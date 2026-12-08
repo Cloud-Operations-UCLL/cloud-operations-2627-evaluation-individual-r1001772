@@ -18,7 +18,8 @@ installing components by hand.
     |-- apps/
     |   |-- argocd.yaml
     |   |-- cluster-dev.yaml
-    |   `-- metrics-server.yaml
+    |   |-- metrics-server.yaml
+    |   `-- vcluster-prod.yaml
     `-- argocd/
         |-- kustomization.yaml
         `-- resource-limits.yaml
@@ -43,6 +44,14 @@ metadata only, not cluster credentials. `metrics-server.yaml` installs the
 pinned Metrics Server chart on the host cluster; this supplies the Kubernetes
 Metrics API used by `kubectl top` and resource-based HPAs. It does not provide
 Prometheus history or replace Prometheus for rollout analysis.
+
+`vcluster-prod.yaml` defines a pinned vcluster as the logical `prod` cluster.
+It runs on the same host node as the `dev` cluster, so it adds isolation but
+not capacity or a separate failure domain. The chart and OSS image are pinned
+to v0.38.0, with a 256 MiB memory request and a 512 MiB limit. Its namespace
+starts in Pod Security audit/warn mode. Register its generated kubeconfig with
+Argo CD only after the vcluster is healthy; keep the resulting credentials out
+of Git.
 
 ## Prerequisites
 
