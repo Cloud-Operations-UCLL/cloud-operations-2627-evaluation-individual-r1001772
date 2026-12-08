@@ -12,6 +12,8 @@ installing components by hand.
 |-- bootstrap.ps1
 |-- bootstrap/
 |   `-- argocd-namespace.yaml
+|-- scripts/
+|   `-- register-vcluster-prod.ps1
 `-- gitops/
     |-- root/
     |   `-- root-app.yaml
@@ -19,6 +21,7 @@ installing components by hand.
     |   |-- argocd.yaml
     |   |-- cluster-dev.yaml
     |   |-- metrics-server.yaml
+    |   |-- rollouts-appset.yaml
     |   `-- vcluster-prod.yaml
     `-- argocd/
         |-- kustomization.yaml
@@ -52,6 +55,25 @@ to v0.38.0, with a 256 MiB memory request and a 512 MiB limit. Its namespace
 starts in Pod Security audit/warn mode. Register its generated kubeconfig with
 Argo CD only after the vcluster is healthy; keep the resulting credentials out
 of Git.
+
+`rollouts-appset.yaml` uses the `env=dev` and `env=prod` cluster labels to
+install a resource-capped Argo Rollouts controller in both environments.
+The dashboard is disabled. The Gateway API traffic-router plugin is a separate
+follow-up; do not treat this controller installation alone as exact canary
+traffic splitting.
+
+After the `vcluster-prod` Application is Healthy, register it with Argo CD:
+
+```powershell
+.\scripts\register-vcluster-prod.ps1 -ExpectedContext "YOUR-CLUSTER-CONTEXT" -DryRun
+.\scripts\register-vcluster-prod.ps1 -ExpectedContext "YOUR-CLUSTER-CONTEXT"
+```
+
+The script checks the context and vcluster health, validates the service and
+certificate, then creates the `cluster-prod` Secret directly in `argocd`.
+This is the deliberate runtime-credential exception: credentials are read from
+the generated in-cluster Secret and are never written to Git or a local file.
+The `-DryRun` option validates the Secret without creating it.
 
 ## Prerequisites
 
