@@ -16,7 +16,9 @@ installing components by hand.
     |-- root/
     |   `-- root-app.yaml
     |-- apps/
-    |   `-- argocd.yaml
+    |   |-- argocd.yaml
+    |   |-- cluster-dev.yaml
+    |   `-- metrics-server.yaml
     `-- argocd/
         |-- kustomization.yaml
         `-- resource-limits.yaml
@@ -29,6 +31,18 @@ pinned Argo CD install manifest, so the bootstrap installation is subsequently
 managed from Git. A `LimitRange` is applied before Argo CD starts and then
 managed by Argo CD; it supplies default CPU and memory requests and limits to
 containers in the `argocd` namespace.
+
+The bootstrap namespace manifest sets Pod Security `audit` and `warn` to
+`restricted` without enforcing it. After changing bootstrap-managed namespace
+labels, rerun the bootstrap script with the exact current context to apply
+them; Git alone does not reconcile the bootstrap namespace.
+
+The `cluster-dev.yaml` Secret registers the local cluster with Argo CD under
+the `dev` label for later ApplicationSet selection. It contains connection
+metadata only, not cluster credentials. `metrics-server.yaml` installs the
+pinned Metrics Server chart on the host cluster; this supplies the Kubernetes
+Metrics API used by `kubectl top` and resource-based HPAs. It does not provide
+Prometheus history or replace Prometheus for rollout analysis.
 
 ## Prerequisites
 
@@ -86,6 +100,18 @@ Keep its configuration in Git and pin chart or manifest versions. For later
 delivery and policy topics, Prometheus is a useful addition; it is not installed
 by this minimal baseline, so cluster capacity can be considered before adding
 it.
+
+After merging the Metrics Server Application through Git, verify it with:
+
+```powershell
+kubectl get apiservice v1beta1.metrics.k8s.io
+kubectl top nodes
+kubectl top pods -A
+```
+
+If Metrics Server cannot scrape a kubelet, inspect its events and logs before
+changing TLS settings. Do not enable insecure kubelet TLS unless the observed
+certificate error requires it and the exception is documented.
 
 ## Recovery
 
