@@ -109,9 +109,11 @@ kubectl top nodes
 kubectl top pods -A
 ```
 
-If Metrics Server cannot scrape a kubelet, inspect its events and logs before
-changing TLS settings. Do not enable insecure kubelet TLS unless the observed
-certificate error requires it and the exception is documented.
+The lab's Talos kubelet certificate currently fails IP SAN validation from
+Metrics Server. The chart therefore sets `--kubelet-insecure-tls` so metrics
+can be collected. This disables verification of kubelet serving certificates
+and is a lab-specific exception, not a production setting. Remove it if the
+kubelet certificate is corrected to validate for the node address.
 
 ## Recovery
 
