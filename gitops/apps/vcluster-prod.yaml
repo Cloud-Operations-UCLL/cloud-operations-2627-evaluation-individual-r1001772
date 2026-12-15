@@ -13,6 +13,10 @@ spec:
       releaseName: prod
       valuesObject:
         controlPlane:
+          backingStore:
+            etcd:
+              embedded:
+                enabled: true
           distro:
             k8s:
               controllerManager:
@@ -29,7 +33,7 @@ spec:
                 cpu: 100m
                 memory: 256Mi
               limits:
-                memory: 512Mi
+                memory: 768Mi
   destination:
     server: https://kubernetes.default.svc
     namespace: vcluster-prod
