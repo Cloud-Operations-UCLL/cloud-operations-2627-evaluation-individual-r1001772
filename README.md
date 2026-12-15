@@ -58,9 +58,12 @@ of Git.
 
 `rollouts-appset.yaml` uses the `env=dev` and `env=prod` cluster labels to
 install a resource-capped Argo Rollouts controller in both environments.
-The dashboard is disabled. The Gateway API traffic-router plugin is a separate
-follow-up; do not treat this controller installation alone as exact canary
-traffic splitting.
+The dashboard is disabled. Prod uses Argo CD's legacy diff for this Application
+because the vcluster API was dropping connections during server-side diff
+dry-runs; Server-Side Apply remains enabled for synchronization. Re-enable
+server-side diff only after verifying it is stable against the vcluster. The
+Gateway API traffic-router plugin is a separate follow-up; do not treat this
+controller installation alone as exact canary traffic splitting.
 
 After the `vcluster-prod` Application is Healthy, register it with Argo CD:
 

@@ -4,6 +4,9 @@ metadata:
   name: argo-rollouts
   namespace: argocd
 spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
   generators:
     - clusters:
         selector:
@@ -15,7 +18,9 @@ spec:
                 - prod
   template:
     metadata:
-      name: argo-rollouts-{{name}}
+      name: argo-rollouts-{{.name}}
+      annotations:
+        argocd.argoproj.io/compare-options: '{{ if eq .metadata.labels.env "prod" }}ServerSideDiff=false{{ else }}ServerSideDiff=true{{ end }}'
     spec:
       project: default
       source:
@@ -34,7 +39,7 @@ spec:
             dashboard:
               enabled: false
       destination:
-        server: '{{server}}'
+        server: '{{.server}}'
         namespace: argo-rollouts
       syncPolicy:
         automated:
