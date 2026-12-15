@@ -13,6 +13,13 @@ spec:
       releaseName: prod
       valuesObject:
         controlPlane:
+          distro:
+            k8s:
+              controllerManager:
+                extraArgs:
+                  - --leader-elect-renew-deadline=30s
+                  - --leader-elect-lease-duration=45s
+                  - --leader-elect-retry-period=5s
           statefulSet:
             image:
               repository: loft-sh/vcluster-oss
