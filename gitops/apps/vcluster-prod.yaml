@@ -15,7 +15,7 @@ spec:
         controlPlane:
           backingStore:
             etcd:
-              embedded:
+              deploy:
                 enabled: true
           distro:
             k8s:
