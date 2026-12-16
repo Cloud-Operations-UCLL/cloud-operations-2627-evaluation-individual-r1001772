@@ -51,10 +51,13 @@ Prometheus history or replace Prometheus for rollout analysis.
 `vcluster-prod.yaml` defines a pinned vcluster as the logical `prod` cluster.
 It runs on the same host node as the `dev` cluster, so it adds isolation but
 not capacity or a separate failure domain. The chart and OSS image are pinned
-to v0.38.0, with a 256 MiB memory request and a 512 MiB limit. Its namespace
-starts in Pod Security audit/warn mode. Register its generated kubeconfig with
-Argo CD only after the vcluster is healthy; keep the resulting credentials out
-of Git.
+to v0.38.0 and uses the chart's deployed etcd backend because embedded etcd is
+not available in the OSS image. The vcluster has a 256 MiB request and 768 MiB
+memory limit; etcd has a 128 MiB request and 256 MiB limit. Keep the namespace
+in Pod Security audit/warn mode: the vcluster control-plane container runs as
+UID 0, so restricted enforcement would block its next pod replacement. This is
+a documented platform exception; the workload namespaces should still move to
+enforce after audit findings are resolved.
 
 `rollouts-appset.yaml` uses the `env=dev` and `env=prod` cluster labels to
 install a resource-capped Argo Rollouts controller in both environments.
@@ -73,10 +76,14 @@ After the `vcluster-prod` Application is Healthy, register it with Argo CD:
 ```
 
 The script checks the context and vcluster health, validates the service and
-certificate, then creates the `cluster-prod` Secret directly in `argocd`.
-This is the deliberate runtime-credential exception: credentials are read from
-the generated in-cluster Secret and are never written to Git or a local file.
-The `-DryRun` option validates the Secret without creating it.
+certificate, and waits for the forwarded API to become ready with the expected
+TLS server name. It creates a restricted ServiceAccount for Argo CD and stores
+its token in the `cluster-prod` Secret directly in `argocd`; the account has
+namespaced permissions in the declared workload namespaces and cluster-level
+permissions only for the Rollouts CRDs/RBAC resources and namespace metadata.
+These runtime credentials are never written to Git. `-DryRun` checks the
+existing admin connection and server-side validates the Secret without
+creating it; it does not create or test the deployer ServiceAccount.
 
 ## Prerequisites
 

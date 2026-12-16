@@ -2,7 +2,9 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ExpectedContext,
 
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    [switch]$UseAdminClientCert
 )
 
 $ErrorActionPreference = "Stop"
@@ -70,15 +72,259 @@ if (-not $caData -or -not $certData -or -not $keyData) {
 }
 
 $server = "https://$vclusterService.$vclusterNamespace.svc.cluster.local:443"
-$clusterConfig = @{
-    tlsClientConfig = @{
-        insecure = $false
-        serverName = $vclusterService
-        caData = $caData
-        certData = $certData
-        keyData = $keyData
+
+if ($UseAdminClientCert -or $DryRun) {
+    $clusterConfig = @{
+        tlsClientConfig = @{
+            insecure = $false
+            serverName = $vclusterService
+            caData = $caData
+            certData = $certData
+            keyData = $keyData
+        }
+    } | ConvertTo-Json -Compress -Depth 4
+}
+else {
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vc-reg-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tempDir | Out-Null
+    $caFile = Join-Path $tempDir "ca.crt"
+    $certFile = Join-Path $tempDir "client.crt"
+    $keyFile = Join-Path $tempDir "client.key"
+    $pfJob = $null
+
+    try {
+        [IO.File]::WriteAllBytes($caFile, [Convert]::FromBase64String($caData))
+        [IO.File]::WriteAllBytes($certFile, [Convert]::FromBase64String($certData))
+        [IO.File]::WriteAllBytes($keyFile, [Convert]::FromBase64String($keyData))
+
+        # Use the generated kubeconfig to bootstrap the scoped ServiceAccount inside the vcluster.
+        $vcKubeconfig = Join-Path $tempDir "vc.kubeconfig"
+        @"
+apiVersion: v1
+kind: Config
+clusters:
+- name: prod
+  cluster:
+    server: https://127.0.0.1:8443
+    tls-server-name: $vclusterService
+    certificate-authority: $caFile
+users:
+- name: bootstrap-admin
+  user:
+    client-certificate: $certFile
+    client-key: $keyFile
+contexts:
+- name: prod
+  context:
+    cluster: prod
+    user: bootstrap-admin
+current-context: prod
+"@ | Set-Content -Path $vcKubeconfig
+
+        $pfJob = Start-Job -ScriptBlock {
+            param($ctx, $ns, $svc)
+            & kubectl --context $ctx -n $ns port-forward "svc/$svc" 8443:443
+        } -ArgumentList $ExpectedContext, $vclusterNamespace, $vclusterService
+
+        $apiReady = $false
+        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            if ($pfJob.State -in @("Completed", "Failed", "Stopped")) {
+                $portForwardOutput = (Receive-Job -Job $pfJob 2>&1 | Out-String).Trim()
+                throw "The vcluster port-forward exited before the API became ready. $portForwardOutput"
+            }
+
+            $readyResponse = & kubectl --kubeconfig $vcKubeconfig --request-timeout=2s get --raw=/readyz 2>$null
+            if ($LASTEXITCODE -eq 0 -and ($readyResponse -join "").Trim() -eq "ok") {
+                $apiReady = $true
+                break
+            }
+
+            Start-Sleep -Seconds 1
+        }
+        if (-not $apiReady) {
+            throw "The vcluster API did not become ready through the port-forward within 30 seconds."
+        }
+
+        $rbacManifest = @"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-prod
+  labels:
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: argo-rollouts
+  labels:
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kyverno
+  labels:
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: argocd-deployer
+  namespace: kube-system
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: argocd-deployer-token
+  namespace: kube-system
+  annotations:
+    kubernetes.io/service-account.name: argocd-deployer
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argocd-prod-platform-deployer
+rules:
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    resourceNames:
+      - analysisruns.argoproj.io
+      - analysistemplates.argoproj.io
+      - clusteranalysistemplates.argoproj.io
+      - experiments.argoproj.io
+      - rollouts.argoproj.io
+    verbs: ["update", "patch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames:
+      - argo-rollouts-prod
+      - argo-rollouts-prod-aggregate-to-admin
+      - argo-rollouts-prod-aggregate-to-edit
+      - argo-rollouts-prod-aggregate-to-view
+    verbs: ["update", "patch", "delete", "escalate", "bind"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings"]
+    resourceNames: ["argo-rollouts-prod"]
+    verbs: ["update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["demo-prod", "argo-rollouts", "kyverno"]
+    verbs: ["update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: argocd-prod-platform-deployer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-platform-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-demo-prod
+  namespace: demo-prod
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-platform-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-rollouts
+  namespace: argo-rollouts
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-platform-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-kyverno
+  namespace: kyverno
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-platform-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+"@
+        $rbacManifest | & kubectl --kubeconfig $vcKubeconfig apply --server-side --field-manager=register-vcluster-prod -f -
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not configure scoped ServiceAccount inside vcluster-prod."
+        }
+
+        $bearerTokenB64 = $null
+        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $tokenResponse = & kubectl --kubeconfig $vcKubeconfig --request-timeout=2s -n kube-system get secret argocd-deployer-token -o jsonpath='{.data.token}' 2>$null
+            if ($LASTEXITCODE -eq 0 -and $tokenResponse) {
+                $bearerTokenB64 = ($tokenResponse -join "").Trim()
+                break
+            }
+            Start-Sleep -Seconds 1
+        }
+        if (-not $bearerTokenB64) {
+            throw "The argocd-deployer ServiceAccount token was not available within 30 seconds."
+        }
+        $bearerToken = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($bearerTokenB64))
+
+        $clusterConfig = @{
+            bearerToken = $bearerToken
+            tlsClientConfig = @{
+                insecure = $false
+                serverName = $vclusterService
+                caData = $caData
+            }
+        } | ConvertTo-Json -Compress -Depth 4
     }
-} | ConvertTo-Json -Compress -Depth 4
+    finally {
+        if ($pfJob) {
+            Stop-Job $pfJob -ErrorAction SilentlyContinue
+            Remove-Job $pfJob -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 $clusterSecret = @{
     apiVersion = "v1"
@@ -99,7 +345,7 @@ $clusterSecret = @{
     }
 } | ConvertTo-Json -Depth 8
 
-$kubectlArgs = @("--context", $ExpectedContext, "apply", "-f", "-")
+$kubectlArgs = @("--context", $ExpectedContext, "apply", "--server-side", "--field-manager=register-vcluster-prod", "-f", "-")
 if ($DryRun) {
     $kubectlArgs += "--dry-run=server"
 }

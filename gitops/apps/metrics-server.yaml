@@ -4,7 +4,7 @@ metadata:
   name: metrics-server
   namespace: argocd
 spec:
-  project: default
+  project: platform
   source:
     repoURL: https://kubernetes-sigs.github.io/metrics-server/
     chart: metrics-server
@@ -13,6 +13,12 @@ spec:
       valuesObject:
         args:
           - --kubelet-insecure-tls
+        resources:
+          requests:
+            cpu: 25m
+            memory: 48Mi
+          limits:
+            memory: 96Mi
   destination:
     server: https://kubernetes.default.svc
     namespace: kube-system
