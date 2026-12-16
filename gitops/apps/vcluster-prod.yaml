@@ -40,7 +40,6 @@ spec:
                 cpu: 100m
                 memory: 256Mi
               limits:
-                cpu: null
                 memory: 768Mi
   destination:
     server: https://kubernetes.default.svc

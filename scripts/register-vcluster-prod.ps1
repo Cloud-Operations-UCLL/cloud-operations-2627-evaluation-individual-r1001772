@@ -127,14 +127,24 @@ current-context: prod
         } -ArgumentList $ExpectedContext, $vclusterNamespace, $vclusterService
 
         $apiReady = $false
+        $lastReadyProbe = ""
         for ($attempt = 0; $attempt -lt 30; $attempt++) {
             if ($pfJob.State -in @("Completed", "Failed", "Stopped")) {
                 $portForwardOutput = (Receive-Job -Job $pfJob 2>&1 | Out-String).Trim()
                 throw "The vcluster port-forward exited before the API became ready. $portForwardOutput"
             }
 
-            $readyResponse = & kubectl --kubeconfig $vcKubeconfig --request-timeout=2s get --raw=/readyz 2>$null
-            if ($LASTEXITCODE -eq 0 -and ($readyResponse -join "").Trim() -eq "ok") {
+            $previousErrorActionPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                $readyResponse = & kubectl --kubeconfig $vcKubeconfig --request-timeout=2s get --raw=/readyz 2>&1
+                $readyExitCode = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $previousErrorActionPreference
+            }
+            $lastReadyProbe = ($readyResponse -join "").Trim()
+            if ($readyExitCode -eq 0 -and $lastReadyProbe -eq "ok") {
                 $apiReady = $true
                 break
             }
@@ -142,7 +152,7 @@ current-context: prod
             Start-Sleep -Seconds 1
         }
         if (-not $apiReady) {
-            throw "The vcluster API did not become ready through the port-forward within 30 seconds."
+            throw "The vcluster API did not become ready through the port-forward within 30 seconds. Last probe: $lastReadyProbe"
         }
 
         $rbacManifest = @"
