@@ -21,25 +21,32 @@ installing components by hand.
     |   |-- argocd.yaml
     |   |-- cluster-dev.yaml
     |   |-- metrics-server.yaml
+    |   |-- projects.yaml
     |   |-- rollouts-appset.yaml
     |   `-- vcluster-prod.yaml
-    `-- argocd/
-        |-- kustomization.yaml
-        `-- resource-limits.yaml
+    |-- argocd/
+    |   |-- kustomization.yaml
+    |   `-- resource-limits.yaml
+    `-- projects/
+        `-- platform-projects.yaml
 ```
 
 `bootstrap.ps1` installs the pinned Argo CD release and creates the root
 Application. The root Application watches `gitops/apps`; that directory
-declares child Applications. The Argo CD child Application reconciles the
-pinned Argo CD install manifest, so the bootstrap installation is subsequently
-managed from Git. A `LimitRange` is applied before Argo CD starts and then
-managed by Argo CD; it supplies default CPU and memory requests and limits to
-containers in the `argocd` namespace.
+declares child Applications, including the Application that installs the
+AppProjects from `gitops/projects`. Those projects separate platform
+infrastructure from dev and prod workloads and constrain workload destinations.
+The Argo CD child Application reconciles the pinned Argo CD install manifest,
+so the bootstrap installation is subsequently managed from Git. The Dex and
+notifications components are disabled, and resource requests and limits are
+set for the application controller and repo server. A `LimitRange` is applied
+before Argo CD starts and then managed by Argo CD; it supplies default CPU and
+memory requests and limits to containers in the `argocd` namespace.
 
-The bootstrap namespace manifest sets Pod Security `audit` and `warn` to
-`restricted` without enforcing it. After changing bootstrap-managed namespace
-labels, rerun the bootstrap script with the exact current context to apply
-them; Git alone does not reconcile the bootstrap namespace.
+The bootstrap namespace manifest enforces Pod Security `restricted` and also
+sets `audit` and `warn` to `restricted`. After changing bootstrap-managed
+namespace labels, rerun the bootstrap script with the exact current context to
+apply them; Git alone does not reconcile the bootstrap namespace.
 
 The `cluster-dev.yaml` Secret registers the local cluster with Argo CD under
 the `dev` label for later ApplicationSet selection. It contains connection
@@ -75,15 +82,19 @@ After the `vcluster-prod` Application is Healthy, register it with Argo CD:
 .\scripts\register-vcluster-prod.ps1 -ExpectedContext "YOUR-CLUSTER-CONTEXT"
 ```
 
-The script checks the context and vcluster health, validates the service and
-certificate, and waits for the forwarded API to become ready with the expected
-TLS server name. It creates a restricted ServiceAccount for Argo CD and stores
-its token in the `cluster-prod` Secret directly in `argocd`; the account has
-namespaced permissions in the declared workload namespaces and cluster-level
-permissions only for the Rollouts CRDs/RBAC resources and namespace metadata.
-These runtime credentials are never written to Git. `-DryRun` checks the
-existing admin connection and server-side validates the Secret without
-creating it; it does not create or test the deployer ServiceAccount.
+For a normal registration, the script checks the context and vcluster health,
+validates the service and certificate, and waits for the forwarded API to
+become ready with the expected TLS server name. It creates a restricted
+ServiceAccount for Argo CD and stores its token in the `cluster-prod` Secret
+directly in `argocd`; the account has namespaced permissions in the declared
+workload namespaces and cluster-level permissions only for the Rollouts
+CRDs/RBAC resources and namespace metadata. These runtime credentials are
+never written to Git. `-DryRun` server-side validates the generated cluster
+Secret without creating it and does not test a connection to the vcluster API
+or create/test the scoped deployer ServiceAccount. The optional
+`-UseAdminClientCert` switch registers the cluster using the generated vcluster
+admin client certificate instead of creating and using the scoped deployer
+ServiceAccount; use it only when that broader credential is intended.
 
 ## Prerequisites
 
