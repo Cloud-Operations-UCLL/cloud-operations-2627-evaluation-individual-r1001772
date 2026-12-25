@@ -1,0 +1,6 @@
+- op: replace
+  path: /spec/template/spec/containers/0/env/0/value
+  value: "0"
+- op: replace
+  path: /spec/template/spec/containers/0/env/1/value
+  value: "0"

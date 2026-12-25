@@ -1,0 +1,123 @@
+name: Build and publish demo image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "demo/*.go"
+      - "demo/go.mod"
+      - "demo/Dockerfile"
+      - ".github/workflows/build-publish.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: image-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Build, sign, and propose dev digest
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      actions: write
+      attestations: write
+      contents: write
+      id-token: write
+      packages: write
+      pull-requests: write
+    env:
+      IMAGE_NAME: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo
+    steps:
+      - name: Require the main branch
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "The image publisher must run from main so its signature identity matches the admission policy." >&2
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push immutable image
+        id: build
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
+        with:
+          context: ./demo
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          build-args: |
+            BUILD_VERSION=${{ github.sha }}
+          provenance: mode=max
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@fb28c2b6339dcd94da6e4cbcbc5e888961f6f8c3
+        with:
+          cosign-release: v3.1.7
+
+      - name: Sign image with GitHub OIDC
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE_NAME}@${DIGEST}"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Update dev overlay digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Build returned an invalid image digest: $DIGEST" >&2
+            exit 1
+          fi
+          sed -i -E "s/(digest: )sha256:[a-f0-9]{64}$/\1${DIGEST}/" \
+            demo/k8s/overlays/dev/kustomization.yaml
+          grep -Fq "digest: $DIGEST" demo/k8s/overlays/dev/kustomization.yaml
+
+      - name: Create dev image promotion PR
+        id: dev-pr
+        uses: peter-evans/create-pull-request@271a8d0340265f705b14b6d32b9829c1cb33d45e
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          base: main
+          branch: automation/dev-image-${{ github.sha }}
+          delete-branch: true
+          add-paths: demo/k8s/overlays/dev/kustomization.yaml
+          commit-message: "chore: promote demo image to dev"
+          title: "Promote demo image to dev"
+          body: |
+            Promote the signed demo image built from `${{ github.sha }}`.
+
+            Image: `${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}`
+          labels: automated, delivery
+
+      - name: Dispatch CI for the generated PR
+        if: steps.dev-pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: automation/dev-image-${{ github.sha }}
+        run: |
+          curl --fail --silent --show-error --request POST \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+            --data "{\"ref\":\"$BRANCH\"}"

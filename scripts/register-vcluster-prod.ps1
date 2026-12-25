@@ -187,6 +187,16 @@ metadata:
     pod-security.kubernetes.io/warn-version: latest
 ---
 apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+---
+apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: argocd-deployer
@@ -200,6 +210,15 @@ metadata:
   annotations:
     kubernetes.io/service-account.name: argocd-deployer
 type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argocd-prod-namespaced-deployer
+rules:
+  - apiGroups: ["*"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -241,7 +260,7 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["namespaces"]
-    resourceNames: ["demo-prod", "argo-rollouts", "kyverno"]
+    resourceNames: ["demo-prod", "argo-rollouts", "kyverno", "monitoring"]
     verbs: ["update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -252,6 +271,20 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: argocd-prod-platform-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-namespaced
+  namespace: demo-prod
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-namespaced-deployer
 subjects:
   - kind: ServiceAccount
     name: argocd-deployer
@@ -274,6 +307,20 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
+  name: argocd-deployer-namespaced
+  namespace: argo-rollouts
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-namespaced-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
   name: argocd-deployer-rollouts
   namespace: argo-rollouts
 roleRef:
@@ -288,12 +335,40 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
+  name: argocd-deployer-namespaced
+  namespace: kyverno
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-namespaced-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
   name: argocd-deployer-kyverno
   namespace: kyverno
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: argocd-prod-platform-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-namespaced
+  namespace: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-namespaced-deployer
 subjects:
   - kind: ServiceAccount
     name: argocd-deployer
@@ -351,6 +426,8 @@ $clusterSecret = @{
     stringData = @{
         name = "prod"
         server = $server
+        namespaces = "demo-prod,argo-rollouts,kyverno,monitoring"
+        clusterResources = "true"
         config = $clusterConfig
     }
 } | ConvertTo-Json -Depth 8

@@ -1,0 +1,22 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: disallow-host-namespaces
+policies:
+  - ../../disallow-host-namespaces.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/host-network-pod.yaml
+results:
+  - policy: disallow-host-namespaces
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: disallow-host-namespaces
+    rule: validation
+    resources:
+      - host-network-pod
+    kind: Pod
+    result: fail

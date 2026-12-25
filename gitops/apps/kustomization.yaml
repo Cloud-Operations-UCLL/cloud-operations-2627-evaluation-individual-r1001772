@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - argocd.yaml
+  - cluster-dev.yaml
+  - demo-appset.yaml
+  - kyverno-appset.yaml
+  - metrics-server.yaml
+  - prometheus-appset.yaml
+  - projects.yaml
+  - rollouts-appset.yaml
+  - vcluster-prod.yaml

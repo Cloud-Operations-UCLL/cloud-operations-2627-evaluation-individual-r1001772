@@ -12,17 +12,32 @@ installing components by hand.
 |-- bootstrap.ps1
 |-- bootstrap/
 |   `-- argocd-namespace.yaml
+|-- demo/
+|   |-- Dockerfile
+|   |-- main.go
+|   `-- k8s/
+|       |-- base/
+|       `-- overlays/
 |-- scripts/
 |   `-- register-vcluster-prod.ps1
+|-- policies/
+|   |-- *.yaml (nine CEL ValidatingPolicies and one ImageValidatingPolicy)
+|   `-- tests/
+|       `-- <policy-case>/
+|           `-- kyverno-test.yaml
 `-- gitops/
     |-- root/
     |   `-- root-app.yaml
     |-- apps/
     |   |-- argocd.yaml
     |   |-- cluster-dev.yaml
+    |   |-- demo-appset.yaml
+    |   |-- kyverno-appset.yaml
     |   |-- metrics-server.yaml
+    |   |-- prometheus-appset.yaml
     |   |-- projects.yaml
     |   |-- rollouts-appset.yaml
+    |   |-- kustomization.yaml
     |   `-- vcluster-prod.yaml
     |-- argocd/
     |   |-- kustomization.yaml
@@ -87,11 +102,14 @@ validates the service and certificate, and waits for the forwarded API to
 become ready with the expected TLS server name. It creates a restricted
 ServiceAccount for Argo CD and stores its token in the `cluster-prod` Secret
 directly in `argocd`; the account has namespaced permissions in the declared
-workload namespaces and cluster-level permissions only for the Rollouts
-CRDs/RBAC resources and namespace metadata. These runtime credentials are
-never written to Git. `-DryRun` server-side validates the generated cluster
-Secret without creating it and does not test a connection to the vcluster API
-or create/test the scoped deployer ServiceAccount. The optional
+workload namespaces (`demo-prod`, `argo-rollouts`, `kyverno`, and `monitoring`)
+and cluster-level permissions only for the Rollouts CRDs/RBAC resources and
+namespace metadata. Argo CD watches only those workload namespaces in prod,
+and `resource.respectRBAC` prevents inaccessible cluster-scoped resource
+types from breaking its cache. These runtime credentials are never written to
+Git. `-DryRun` server-side validates the generated cluster Secret without
+creating it and does not test a connection to the vcluster API or create/test
+the scoped deployer ServiceAccount. The optional
 `-UseAdminClientCert` switch registers the cluster using the generated vcluster
 admin client certificate instead of creating and using the scoped deployer
 ServiceAccount; use it only when that broader credential is intended.
@@ -147,11 +165,78 @@ reconciles from Git without manually installing components afterward.
 
 ## Add platform components
 
-Add each component as an Argo CD `Application` manifest under `gitops/apps/`.
-Keep its configuration in Git and pin chart or manifest versions. For later
-delivery and policy topics, Prometheus is a useful addition; it is not installed
-by this minimal baseline, so cluster capacity can be considered before adding
-it.
+`kyverno-appset.yaml` installs Kyverno chart 3.10.0, nine CEL
+ValidatingPolicies, and one ImageValidatingPolicy in both registered
+environments. The CEL policies are scoped to `demo-dev` and `demo-prod`; they
+check privileged and host-namespace use, non-root execution, immutable images
+and approved registries, health probes, resource requests/limits, and dropped
+Linux capabilities. They start in Audit mode so PolicyReports can be reviewed
+without blocking workloads. The image policy denies unsigned demo images and
+requires signed SLSA provenance from the main-branch build workflow. The CI
+workflow runs positive and negative Kyverno CLI tests for the nine CEL
+policies.
+
+`prometheus-appset.yaml` installs Prometheus chart 31.3.1 in both environments.
+Optional exporters and Alertmanager are disabled, retention is limited to two
+days, and the resource requests are capped for the shared lab node. It scrapes
+the demo service's `/metrics` endpoint for later Rollouts analysis. The new
+`kyverno` and `monitoring` namespaces start with Pod Security audit/warn labels;
+move them to `enforce=restricted` only after their audit findings are checked.
+
+`demo-appset.yaml` deploys the demo as an Argo Rollout into `demo-dev` and
+`demo-prod`. The canary uses Prometheus error-rate and retained-memory
+measurements to abort a failing revision. The workload namespaces enforce the
+restricted Pod Security Standard; the platform operator namespaces remain in
+audit/warn until their audit findings are checked.
+
+Both platform ApplicationSets and the demo ApplicationSet select the
+`env=dev` and `env=prod` cluster labels. They are Git-managed and should be
+allowed to reconcile normally; do not install these charts manually.
+
+## Image delivery and promotion
+
+`ci.yml` uses `${{ vars.RUNNER || 'ubuntu-latest' }}`, cancels superseded runs,
+and validates Go, Kustomize, and policy tests. The image workflow runs only on
+`main` (or when manually dispatched on `main`): it builds the demo image,
+publishes a commit-SHA tag to GHCR, records the immutable digest, signs it
+keylessly with Cosign, and publishes SLSA build provenance. It then opens a PR
+updating the dev overlay digest. Argo CD deploys the dev digest only after
+that PR is reviewed and merged.
+
+After the digest has been verified in dev, run the **Promote demo image to
+prod** workflow from the Actions tab with the exact `sha256:...` digest. It
+verifies the signature and provenance before opening a separate PR for the
+prod overlay. Do not edit the prod digest directly. Neither workflow has
+Kubernetes credentials.
+
+GHCR must allow the cluster to pull the demo image. Make the package public
+after its first successful publish, or provide a separately managed pull
+secret. Enable GitHub Actions to create pull requests, and configure branch
+protection for `main` to require the `CI / Tests and manifest validation`
+check and a human review for digest-promotion PRs. The generated PR workflow
+dispatches CI explicitly because PRs created with `GITHUB_TOKEN` do not
+automatically trigger `pull_request` workflows.
+
+The initial overlay digest is a placeholder until the first main-branch image
+build produces a signed image. After merging the application manifests, the
+Rollout will remain blocked/unhealthy until the generated dev-digest PR is
+merged; this is expected for that one-time bootstrap.
+
+### Canary failure experiments
+
+For each experiment, change only the corresponding value in
+`demo/k8s/overlays/dev/rollout-patch.yaml`, open and merge a PR, then send
+traffic to `demo-dev` while the canary is progressing:
+
+- Error-rate rollback: set `ERROR_RATE_PERCENT` to `"50"`.
+- Memory-leak rollback: set `LEAK_BYTES_PER_SECOND` to `"1048576"`.
+
+Port-forward the service with
+`kubectl --context YOUR-DEV-CONTEXT -n demo-dev port-forward service/demo 18080:8080`,
+then send requests to `http://127.0.0.1:18080/`. Observe the Rollout and its
+analysis runs with `kubectl --context YOUR-DEV-CONTEXT -n demo-dev get rollout,analysisruns`.
+After collecting the failed analysis and rollback state, revert the experiment
+value through another PR. Do not apply a manual patch to the live cluster.
 
 After merging the Metrics Server Application through Git, verify it with:
 

@@ -1,0 +1,84 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: kyverno
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - clusters:
+        selector:
+          matchExpressions:
+            - key: env
+              operator: In
+              values:
+                - dev
+                - prod
+  template:
+    metadata:
+      name: kyverno-{{.metadata.labels.env}}
+    spec:
+      project: platform
+      sources:
+        - repoURL: https://kyverno.github.io/kyverno/
+          chart: kyverno
+          targetRevision: 3.10.0
+          helm:
+            valuesObject:
+              admissionController:
+                replicas: 1
+                initContainer:
+                  resources:
+                    requests:
+                      cpu: 10m
+                      memory: 32Mi
+                    limits:
+                      memory: 64Mi
+                container:
+                  resources:
+                    requests:
+                      cpu: 50m
+                      memory: 96Mi
+                    limits:
+                      memory: 256Mi
+              backgroundController:
+                replicas: 1
+                resources:
+                  requests:
+                    cpu: 15m
+                    memory: 48Mi
+                  limits:
+                    memory: 128Mi
+              cleanupController:
+                enabled: false
+              reportsController:
+                replicas: 1
+                resources:
+                  requests:
+                    cpu: 15m
+                    memory: 48Mi
+                  limits:
+                    memory: 128Mi
+        - repoURL: https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git
+          targetRevision: main
+          path: policies
+      destination:
+        server: '{{.server}}'
+        namespace: kyverno
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        managedNamespaceMetadata:
+          labels:
+            pod-security.kubernetes.io/audit: restricted
+            pod-security.kubernetes.io/audit-version: latest
+            pod-security.kubernetes.io/warn: restricted
+            pod-security.kubernetes.io/warn-version: latest
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true

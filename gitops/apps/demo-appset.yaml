@@ -1,0 +1,48 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: demo
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - clusters:
+        selector:
+          matchExpressions:
+            - key: env
+              operator: In
+              values:
+                - dev
+                - prod
+  template:
+    metadata:
+      name: demo-{{.metadata.labels.env}}
+    spec:
+      project: apps-{{.metadata.labels.env}}
+      source:
+        repoURL: https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git
+        targetRevision: main
+        path: demo/k8s/overlays/{{.metadata.labels.env}}
+      destination:
+        server: '{{.server}}'
+        namespace: demo-{{.metadata.labels.env}}
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        managedNamespaceMetadata:
+          labels:
+            cloud-operations.ucll/policy-scope: demo-workloads
+            pod-security.kubernetes.io/enforce: restricted
+            pod-security.kubernetes.io/enforce-version: latest
+            pod-security.kubernetes.io/audit: restricted
+            pod-security.kubernetes.io/audit-version: latest
+            pod-security.kubernetes.io/warn: restricted
+            pod-security.kubernetes.io/warn-version: latest
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true

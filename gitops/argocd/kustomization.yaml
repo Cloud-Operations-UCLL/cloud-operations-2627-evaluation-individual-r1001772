@@ -48,3 +48,13 @@ patches:
             memory: 128Mi
           limits:
             memory: 384Mi
+  - target:
+      kind: ConfigMap
+      name: argocd-cm
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argocd-cm
+      data:
+        resource.respectRBAC: normal

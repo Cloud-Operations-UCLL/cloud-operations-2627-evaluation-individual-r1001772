@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    paths:
+      - ".github/workflows/**"
+      - "README.md"
+      - "bootstrap/**"
+      - "bootstrap.ps1"
+      - "demo/**"
+      - "gitops/**"
+      - "policies/**"
+      - "scripts/**"
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - "README.md"
+      - "bootstrap/**"
+      - "bootstrap.ps1"
+      - "demo/**"
+      - "gitops/**"
+      - "policies/**"
+      - "scripts/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Tests and manifest validation
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: demo/go.mod
+
+      - name: Check Go formatting
+        working-directory: demo
+        run: |
+          unformatted="$(gofmt -l *.go)"
+          if [ -n "$unformatted" ]; then
+            printf 'Go files need gofmt:\n%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Test demo service
+        working-directory: demo
+        run: go test ./...
+
+      - name: Install Kyverno CLI
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/kyverno-cli.tar.gz"
+          curl --fail --silent --show-error --location \
+            https://github.com/kyverno/kyverno/releases/download/v1.20.0/kyverno-cli_v1.20.0_linux_x86_64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' \
+            06b8f3ca7b5626473be8fb4d343ad54ab84e317142766f72420e7d44b80942e2 \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" kyverno
+          chmod +x "$RUNNER_TEMP/kyverno"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Test Kyverno policies
+        shell: bash
+        run: |
+          for test_case in policies/tests/*/; do
+            if [[ -f "$test_case/kyverno-test.yaml" ]]; then
+              kyverno test "$test_case" --require-tests
+            fi
+          done
+
+      - name: Validate Kustomize builds
+        run: |
+          go run sigs.k8s.io/kustomize/kustomize/v5@v5.7.1 build gitops/argocd > /dev/null
+          go run sigs.k8s.io/kustomize/kustomize/v5@v5.7.1 build gitops/apps > /dev/null
+          go run sigs.k8s.io/kustomize/kustomize/v5@v5.7.1 build policies > /dev/null
+          go run sigs.k8s.io/kustomize/kustomize/v5@v5.7.1 build demo/k8s/overlays/dev > /dev/null
+          go run sigs.k8s.io/kustomize/kustomize/v5@v5.7.1 build demo/k8s/overlays/prod > /dev/null

@@ -1,0 +1,31 @@
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-health-probes
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Require health probes
+    policies.kyverno.io/category: Reliability
+spec:
+  evaluation:
+    background:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  validations:
+    - message: Every application container must define readiness and liveness probes.
+      expression: |
+        (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
+        (object.spec.containers.all(c, has(c.readinessProbe) && has(c.livenessProbe)) &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, has(c.readinessProbe) && has(c.livenessProbe))))

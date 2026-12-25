@@ -1,0 +1,22 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: require-resources
+policies:
+  - ../../require-resources.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/no-resources-pod.yaml
+results:
+  - policy: require-resources
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: require-resources
+    rule: validation
+    resources:
+      - no-resources-pod
+    kind: Pod
+    result: fail

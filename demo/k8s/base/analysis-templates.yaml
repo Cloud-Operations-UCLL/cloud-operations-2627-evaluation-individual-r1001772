@@ -1,0 +1,37 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: demo-error-rate
+spec:
+  metrics:
+    - name: http-error-rate
+      interval: 30s
+      count: 3
+      failureLimit: 1
+      inconclusiveLimit: 1
+      successCondition: len(result) > 0 && result[0] < 0.05
+      provider:
+        prometheus:
+          address: http://prometheus-server.monitoring.svc.cluster.local
+          query: |
+            (
+              sum(rate(demo_http_requests_total{status_code="500"}[2m])) /
+              clamp_min(sum(rate(demo_http_requests_total[2m])), 0.001)
+            ) or vector(0)
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: demo-memory-limit
+spec:
+  metrics:
+    - name: retained-memory
+      interval: 30s
+      count: 3
+      failureLimit: 1
+      inconclusiveLimit: 1
+      successCondition: len(result) > 0 && result[0] < 33554432
+      provider:
+        prometheus:
+          address: http://prometheus-server.monitoring.svc.cluster.local
+          query: max(demo_retained_memory_bytes) or vector(0)

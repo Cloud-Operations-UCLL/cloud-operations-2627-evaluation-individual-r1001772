@@ -1,0 +1,22 @@
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: require-image-digests
+policies:
+  - ../../require-image-digests.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/tagged-pod.yaml
+results:
+  - policy: require-image-digests
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: require-image-digests
+    rule: validation
+    resources:
+      - tagged-pod
+    kind: Pod
+    result: fail

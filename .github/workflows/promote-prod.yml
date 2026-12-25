@@ -1,0 +1,109 @@
+name: Promote demo image to prod
+
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "Signed sha256 digest deployed and verified in dev"
+        required: true
+        type: string
+
+concurrency:
+  group: promote-prod-${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    name: Verify image and propose prod promotion
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      actions: write
+      contents: write
+      packages: read
+      pull-requests: write
+    env:
+      IMAGE_NAME: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo
+      DIGEST: ${{ inputs.digest }}
+    steps:
+      - name: Require the main branch
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "Run production promotion from main so verification uses the reviewed workflow." >&2
+            exit 1
+          fi
+
+      - name: Validate digest format
+        shell: bash
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Provide a digest in sha256:<64 lowercase hex characters> format." >&2
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@fb28c2b6339dcd94da6e4cbcbc5e888961f6f8c3
+        with:
+          cosign-release: v3.1.7
+
+      - name: Verify signature and SLSA provenance
+        run: |
+          cosign verify \
+            --certificate-identity "https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772/.github/workflows/build-publish.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${IMAGE_NAME}@${DIGEST}"
+          cosign verify-attestation \
+            --type slsaprovenance \
+            --certificate-identity "https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772/.github/workflows/build-publish.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${IMAGE_NAME}@${DIGEST}" > /dev/null
+
+      - name: Update prod overlay digest
+        run: |
+          sed -i -E "s/(digest: )sha256:[a-f0-9]{64}$/\1${DIGEST}/" \
+            demo/k8s/overlays/prod/kustomization.yaml
+          grep -Fq "digest: $DIGEST" demo/k8s/overlays/prod/kustomization.yaml
+          echo "branch=automation/prod-image-${DIGEST#sha256:}" >> "$GITHUB_OUTPUT"
+        id: update
+
+      - name: Create reviewed prod promotion PR
+        id: prod-pr
+        uses: peter-evans/create-pull-request@271a8d0340265f705b14b6d32b9829c1cb33d45e
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          base: main
+          branch: ${{ steps.update.outputs.branch }}
+          delete-branch: true
+          add-paths: demo/k8s/overlays/prod/kustomization.yaml
+          commit-message: "chore: promote demo image to prod"
+          title: "Promote signed demo image to prod"
+          body: |
+            Promote the image digest verified in dev.
+
+            Image: `${{ env.IMAGE_NAME }}@${{ env.DIGEST }}`
+          labels: automated, delivery
+
+      - name: Dispatch CI for the generated PR
+        if: steps.prod-pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.update.outputs.branch }}
+        run: |
+          curl --fail --silent --show-error --request POST \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+            --data "{\"ref\":\"$BRANCH\"}"

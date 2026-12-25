@@ -1,0 +1,97 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: prometheus
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - clusters:
+        selector:
+          matchExpressions:
+            - key: env
+              operator: In
+              values:
+                - dev
+                - prod
+  template:
+    metadata:
+      name: prometheus-{{.metadata.labels.env}}
+    spec:
+      project: platform
+      source:
+        repoURL: https://prometheus-community.github.io/helm-charts
+        chart: prometheus
+        targetRevision: 31.3.1
+        helm:
+          releaseName: prometheus
+          valuesObject:
+            alertmanager:
+              enabled: false
+            kube-state-metrics:
+              enabled: false
+            prometheus-node-exporter:
+              enabled: false
+            prometheus-pushgateway:
+              enabled: false
+            server:
+              replicaCount: 1
+              retention: 2d
+              persistentVolume:
+                enabled: false
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 250m
+                  memory: 512Mi
+              securityContext:
+                runAsUser: 65534
+                runAsGroup: 65534
+                runAsNonRoot: true
+                fsGroup: 65534
+                seccompProfile:
+                  type: RuntimeDefault
+              containerSecurityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+            serverFiles:
+              prometheus.yml:
+                global:
+                  scrape_interval: 10s
+                  scrape_timeout: 5s
+                  evaluation_interval: 15s
+                scrape_configs:
+                  - job_name: prometheus
+                    static_configs:
+                      - targets:
+                          - localhost:9090
+                  - job_name: cloud-operations-demo
+                    metrics_path: /metrics
+                    static_configs:
+                      - targets:
+                          - demo.demo-{{.metadata.labels.env}}.svc.cluster.local:8080
+      destination:
+        server: '{{.server}}'
+        namespace: monitoring
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        managedNamespaceMetadata:
+          labels:
+            pod-security.kubernetes.io/audit: restricted
+            pod-security.kubernetes.io/audit-version: latest
+            pod-security.kubernetes.io/warn: restricted
+            pod-security.kubernetes.io/warn-version: latest
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
