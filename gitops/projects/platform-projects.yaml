@@ -33,7 +33,10 @@ spec:
   destinations:
     - server: https://kubernetes.default.svc
       namespace: demo-dev
-  clusterResourceWhitelist: []
+  clusterResourceWhitelist:
+    - group: ''
+      kind: Namespace
+      name: demo-dev
 ---
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
@@ -47,4 +50,7 @@ spec:
   destinations:
     - name: prod
       namespace: demo-prod
-  clusterResourceWhitelist: []
+  clusterResourceWhitelist:
+    - group: ''
+      kind: Namespace
+      name: demo-dev
