@@ -32,6 +32,8 @@ spec:
           valuesObject:
             alertmanager:
               enabled: false
+            rbac:
+              create: false
             kube-state-metrics:
               enabled: false
             prometheus-node-exporter:
@@ -40,6 +42,10 @@ spec:
               enabled: false
             server:
               replicaCount: 1
+              global:
+                scrape_interval: 10s
+                scrape_timeout: 5s
+                evaluation_interval: 15s
               retention: 2d
               persistentVolume:
                 enabled: false
@@ -63,17 +69,19 @@ spec:
                 capabilities:
                   drop:
                     - ALL
+            scrapeConfigs:
+              kubernetes-api-servers: { enabled: false }
+              kubernetes-nodes: { enabled: false }
+              kubernetes-nodes-cadvisor: { enabled: false }
+              kubernetes-service-endpoints: { enabled: false }
+              kubernetes-service-endpoints-slow: { enabled: false }
+              prometheus-pushgateway: { enabled: false }
+              kubernetes-services: { enabled: false }
+              kubernetes-pods: { enabled: false }
+              kubernetes-pods-slow: { enabled: false }
             serverFiles:
               prometheus.yml:
-                global:
-                  scrape_interval: 10s
-                  scrape_timeout: 5s
-                  evaluation_interval: 15s
                 scrape_configs:
-                  - job_name: prometheus
-                    static_configs:
-                      - targets:
-                          - localhost:9090
                   - job_name: cloud-operations-demo
                     metrics_path: /metrics
                     static_configs:
