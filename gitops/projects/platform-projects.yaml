@@ -53,4 +53,4 @@ spec:
   clusterResourceWhitelist:
     - group: ''
       kind: Namespace
-      name: demo-dev
+      name: demo-prod
