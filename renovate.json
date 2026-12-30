@@ -1,0 +1,32 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "timezone": "Europe/Brussels",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "prConcurrentLimit": 3,
+  "prHourlyLimit": 2,
+  "packageRules": [
+    {
+      "description": "Require manual review and CI verification before merging dependency updates",
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "Leave demo image digest promotions to build-publish.yml and promote-prod.yml",
+      "matchPackageNames": [
+        "ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo"
+      ],
+      "enabled": false
+    }
+  ]
+}

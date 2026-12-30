@@ -12,15 +12,6 @@ on:
       - "policies/**"
       - "scripts/**"
   pull_request:
-    paths:
-      - ".github/workflows/**"
-      - "README.md"
-      - "bootstrap/**"
-      - "bootstrap.ps1"
-      - "demo/**"
-      - "gitops/**"
-      - "policies/**"
-      - "scripts/**"
   workflow_dispatch:
 
 concurrency:
@@ -38,6 +29,14 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
+      - name: Ensure CLI tools are installed
+        shell: bash
+        run: |
+          if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1 || ! command -v gzip >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends curl tar gzip ca-certificates
+          fi
+
       - name: Set up Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
@@ -52,6 +51,10 @@ jobs:
             printf 'Go files need gofmt:\n%s\n' "$unformatted"
             exit 1
           fi
+
+      - name: Vet demo service
+        working-directory: demo
+        run: go vet ./...
 
       - name: Test demo service
         working-directory: demo

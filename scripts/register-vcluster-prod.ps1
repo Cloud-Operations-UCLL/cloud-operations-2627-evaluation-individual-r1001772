@@ -231,11 +231,35 @@ rules:
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     resourceNames:
+      # Argo Rollouts
       - analysisruns.argoproj.io
       - analysistemplates.argoproj.io
       - clusteranalysistemplates.argoproj.io
       - experiments.argoproj.io
       - rollouts.argoproj.io
+      # Kyverno v3.10.0
+      - cleanuppolicies.kyverno.io
+      - clustercleanuppolicies.kyverno.io
+      - clusterephemeralreports.reports.kyverno.io
+      - clusterpolicies.kyverno.io
+      - clusterpolicyreports.wgpolicyk8s.io
+      - deletingpolicies.policies.kyverno.io
+      - ephemeralreports.reports.kyverno.io
+      - generatingpolicies.policies.kyverno.io
+      - globalcontextentries.kyverno.io
+      - imagevalidatingpolicies.policies.kyverno.io
+      - mutatingpolicies.policies.kyverno.io
+      - namespaceddeletingpolicies.policies.kyverno.io
+      - namespacedgeneratingpolicies.policies.kyverno.io
+      - namespacedimagevalidatingpolicies.policies.kyverno.io
+      - namespacedmutatingpolicies.policies.kyverno.io
+      - namespacedvalidatingpolicies.policies.kyverno.io
+      - policies.kyverno.io
+      - policyexceptions.kyverno.io
+      - policyexceptions.policies.kyverno.io
+      - policyreports.wgpolicyk8s.io
+      - updaterequests.kyverno.io
+      - validatingpolicies.policies.kyverno.io
     verbs: ["update", "patch", "delete"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles"]
@@ -243,18 +267,55 @@ rules:
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles"]
     resourceNames:
+      # Argo Rollouts
       - argo-rollouts-prod
       - argo-rollouts-prod-aggregate-to-admin
       - argo-rollouts-prod-aggregate-to-edit
       - argo-rollouts-prod-aggregate-to-view
+      # Kyverno v3.10.0 (incl. PreSync hook)
+      - kyverno-prod:check-legacy-policies
+      - kyverno-prod:admission-controller
+      - kyverno-prod:admission-controller:core
+      - kyverno-prod:background-controller
+      - kyverno-prod:background-controller:core
+      - kyverno-prod:rbac:admin:policies
+      - kyverno-prod:rbac:admin:policyreports
+      - kyverno-prod:rbac:admin:reports
+      - kyverno-prod:rbac:admin:updaterequests
+      - kyverno-prod:rbac:view:policies
+      - kyverno-prod:rbac:view:policyreports
+      - kyverno-prod:rbac:view:reports
+      - kyverno-prod:rbac:view:updaterequests
+      - kyverno-prod:reports-controller
+      - kyverno-prod:reports-controller:core
     verbs: ["update", "patch", "delete", "escalate", "bind"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["view"]
+    verbs: ["bind"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterrolebindings"]
     verbs: ["get", "list", "watch", "create"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterrolebindings"]
-    resourceNames: ["argo-rollouts-prod"]
+    resourceNames:
+      # Argo Rollouts
+      - argo-rollouts-prod
+      # Kyverno v3.10.0 (incl. PreSync hook)
+      - kyverno-prod:check-legacy-policies
+      - kyverno-prod:admission-controller
+      - kyverno-prod:admission-controller:view
+      - kyverno-prod:background-controller
+      - kyverno-prod:background-controller:view
+      - kyverno-prod:reports-controller
+      - kyverno-prod:reports-controller:view
     verbs: ["update", "patch", "delete"]
+  - apiGroups: ["policies.kyverno.io"]
+    resources:
+      - validatingpolicies
+      - imagevalidatingpolicies
+      - policyexceptions
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "list", "watch"]
@@ -293,20 +354,6 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: argocd-deployer-demo-prod
-  namespace: demo-prod
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: argocd-prod-platform-deployer
-subjects:
-  - kind: ServiceAccount
-    name: argocd-deployer
-    namespace: kube-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
   name: argocd-deployer-namespaced
   namespace: argo-rollouts
 roleRef:
@@ -321,40 +368,12 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: argocd-deployer-rollouts
-  namespace: argo-rollouts
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: argocd-prod-platform-deployer
-subjects:
-  - kind: ServiceAccount
-    name: argocd-deployer
-    namespace: kube-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
   name: argocd-deployer-namespaced
   namespace: kyverno
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: argocd-prod-namespaced-deployer
-subjects:
-  - kind: ServiceAccount
-    name: argocd-deployer
-    namespace: kube-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: argocd-deployer-kyverno
-  namespace: kyverno
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: argocd-prod-platform-deployer
 subjects:
   - kind: ServiceAccount
     name: argocd-deployer

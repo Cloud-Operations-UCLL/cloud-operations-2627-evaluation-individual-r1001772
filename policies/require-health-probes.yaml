@@ -27,5 +27,4 @@ spec:
     - message: Every application container must define readiness and liveness probes.
       expression: |
         (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
-        (object.spec.containers.all(c, has(c.readinessProbe) && has(c.livenessProbe)) &&
-         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, has(c.readinessProbe) && has(c.livenessProbe))))
+        object.spec.containers.all(c, has(c.readinessProbe) && has(c.livenessProbe))

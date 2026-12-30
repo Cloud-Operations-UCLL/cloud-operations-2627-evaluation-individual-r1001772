@@ -109,6 +109,15 @@ jobs:
             Image: `${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}`
           labels: automated, delivery
 
+      - name: Ensure curl is installed
+        if: steps.dev-pr.outputs.pull-request-number != ''
+        shell: bash
+        run: |
+          if ! command -v curl >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends curl ca-certificates
+          fi
+
       - name: Dispatch CI for the generated PR
         if: steps.dev-pr.outputs.pull-request-number != ''
         env:

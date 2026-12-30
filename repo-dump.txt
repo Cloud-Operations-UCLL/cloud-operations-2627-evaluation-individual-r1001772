@@ -1,0 +1,3446 @@
+﻿===== FILE: .github/workflows/build-publish.yml =====
+name: Build and publish demo image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "demo/*.go"
+      - "demo/go.mod"
+      - "demo/Dockerfile"
+      - ".github/workflows/build-publish.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: image-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Build, sign, and propose dev digest
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      actions: write
+      attestations: write
+      contents: write
+      id-token: write
+      packages: write
+      pull-requests: write
+    env:
+      IMAGE_NAME: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo
+    steps:
+      - name: Require the main branch
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "The image publisher must run from main so its signature identity matches the admission policy." >&2
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push immutable image
+        id: build
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83
+        with:
+          context: ./demo
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          build-args: |
+            BUILD_VERSION=${{ github.sha }}
+          provenance: mode=max
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@fb28c2b6339dcd94da6e4cbcbc5e888961f6f8c3
+        with:
+          cosign-release: v3.1.7
+
+      - name: Sign image with GitHub OIDC
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE_NAME}@${DIGEST}"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Update dev overlay digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Build returned an invalid image digest: $DIGEST" >&2
+            exit 1
+          fi
+          sed -i -E "s/(digest: )sha256:[a-f0-9]{64}$/\1${DIGEST}/" \
+            demo/k8s/overlays/dev/kustomization.yaml
+          grep -Fq "digest: $DIGEST" demo/k8s/overlays/dev/kustomization.yaml
+
+      - name: Create dev image promotion PR
+        id: dev-pr
+        uses: peter-evans/create-pull-request@271a8d0340265f705b14b6d32b9829c1cb33d45e
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          base: main
+          branch: automation/dev-image-${{ github.sha }}
+          delete-branch: true
+          add-paths: demo/k8s/overlays/dev/kustomization.yaml
+          commit-message: "chore: promote demo image to dev"
+          title: "Promote demo image to dev"
+          body: |
+            Promote the signed demo image built from `${{ github.sha }}`.
+
+            Image: `${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}`
+          labels: automated, delivery
+
+      - name: Dispatch CI for the generated PR
+        if: steps.dev-pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: automation/dev-image-${{ github.sha }}
+        run: |
+          curl --fail --silent --show-error --request POST \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+            --data "{\"ref\":\"$BRANCH\"}"
+
+
+===== FILE: .github/workflows/ci.yml =====
+name: CI
+
+on:
+  push:
+    paths:
+      - ".github/workflows/**"
+      - "README.md"
+      - "bootstrap/**"
+      - "bootstrap.ps1"
+      - "demo/**"
+      - "gitops/**"
+      - "policies/**"
+      - "scripts/**"
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - "README.md"
+      - "bootstrap/**"
+      - "bootstrap.ps1"
+      - "demo/**"
+      - "gitops/**"
+      - "policies/**"
+      - "scripts/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Tests and manifest validation
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: demo/go.mod
+
+      - name: Check Go formatting
+        working-directory: demo
+        run: |
+          unformatted="$(gofmt -l *.go)"
+          if [ -n "$unformatted" ]; then
+            printf 'Go files need gofmt:\n%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Test demo service
+        working-directory: demo
+        run: go test ./...
+
+      - name: Install Kyverno CLI
+        shell: bash
+        run: |
+          archive="$RUNNER_TEMP/kyverno-cli.tar.gz"
+          curl --fail --silent --show-error --location \
+            https://github.com/kyverno/kyverno/releases/download/v1.20.0/kyverno-cli_v1.20.0_linux_x86_64.tar.gz \
+            --output "$archive"
+          printf '%s  %s\n' \
+            06b8f3ca7b5626473be8fb4d343ad54ab84e317142766f72420e7d44b80942e2 \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" kyverno
+          chmod +x "$RUNNER_TEMP/kyverno"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Test Kyverno policies
+        shell: bash
+        run: |
+          for test_case in policies/tests/*/; do
+            if [[ -f "$test_case/kyverno-test.yaml" ]]; then
+              kyverno test "$test_case" --require-tests
+            fi
+          done
+
+      - name: Validate Kustomize builds
+        run: |
+          go run sigs.k8s.io/kustomize/kustomize/v5@v5.7.1 build gitops/argocd > /dev/null
+          go run sigs.k8s.io/kustomize/kustomize/v5@v5.7.1 build gitops/apps > /dev/null
+          go run sigs.k8s.io/kustomize/kustomize/v5@v5.7.1 build policies > /dev/null
+          go run sigs.k8s.io/kustomize/kustomize/v5@v5.7.1 build demo/k8s/overlays/dev > /dev/null
+          go run sigs.k8s.io/kustomize/kustomize/v5@v5.7.1 build demo/k8s/overlays/prod > /dev/null
+
+
+===== FILE: .github/workflows/promote-prod.yml =====
+name: Promote demo image to prod
+
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "Signed sha256 digest deployed and verified in dev"
+        required: true
+        type: string
+
+concurrency:
+  group: promote-prod-${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    name: Verify image and propose prod promotion
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      actions: write
+      contents: write
+      packages: read
+      pull-requests: write
+    env:
+      IMAGE_NAME: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo
+      DIGEST: ${{ inputs.digest }}
+    steps:
+      - name: Require the main branch
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "Run production promotion from main so verification uses the reviewed workflow." >&2
+            exit 1
+          fi
+
+      - name: Validate digest format
+        shell: bash
+        run: |
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Provide a digest in sha256:<64 lowercase hex characters> format." >&2
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@fb28c2b6339dcd94da6e4cbcbc5e888961f6f8c3
+        with:
+          cosign-release: v3.1.7
+
+      - name: Verify signature and SLSA provenance
+        run: |
+          cosign verify \
+            --certificate-identity "https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772/.github/workflows/build-publish.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${IMAGE_NAME}@${DIGEST}"
+          cosign verify-attestation \
+            --type slsaprovenance \
+            --certificate-identity "https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772/.github/workflows/build-publish.yml@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${IMAGE_NAME}@${DIGEST}" > /dev/null
+
+      - name: Update prod overlay digest
+        run: |
+          sed -i -E "s/(digest: )sha256:[a-f0-9]{64}$/\1${DIGEST}/" \
+            demo/k8s/overlays/prod/kustomization.yaml
+          grep -Fq "digest: $DIGEST" demo/k8s/overlays/prod/kustomization.yaml
+          echo "branch=automation/prod-image-${DIGEST#sha256:}" >> "$GITHUB_OUTPUT"
+        id: update
+
+      - name: Create reviewed prod promotion PR
+        id: prod-pr
+        uses: peter-evans/create-pull-request@271a8d0340265f705b14b6d32b9829c1cb33d45e
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          base: main
+          branch: ${{ steps.update.outputs.branch }}
+          delete-branch: true
+          add-paths: demo/k8s/overlays/prod/kustomization.yaml
+          commit-message: "chore: promote demo image to prod"
+          title: "Promote signed demo image to prod"
+          body: |
+            Promote the image digest verified in dev.
+
+            Image: `${{ env.IMAGE_NAME }}@${{ env.DIGEST }}`
+          labels: automated, delivery
+
+      - name: Dispatch CI for the generated PR
+        if: steps.prod-pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ steps.update.outputs.branch }}
+        run: |
+          curl --fail --silent --show-error --request POST \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+            --data "{\"ref\":\"$BRANCH\"}"
+
+
+===== FILE: HANDOFF.md =====
+# Project handoff
+
+## Current state
+
+- Work is on branch `fix/prod-argocd-cache-rbac`, based on `a597e84`.
+- Changes are local and uncommitted. Nothing has been pushed, merged, or applied
+  to a live cluster.
+- The production-cluster registration script was run with `-DryRun`; its Secret
+  passed server-side validation and was not created.
+- Docker image build/publish and live Argo CD, Kyverno, Prometheus, and Rollouts
+  behavior remain unverified because no image has been published and no
+  resources have been applied for this work.
+
+## Implemented
+
+- Git-managed dev/prod demo Rollouts, Prometheus analysis templates, and
+  resource-capped Kyverno and Prometheus ApplicationSets.
+- Nine CEL Kyverno policy cases in Audit mode, with positive and negative CLI
+  tests; a separate image policy requires the signed demo image and provenance.
+- GitHub workflows for CI, signed image publishing/dev digest PRs, and verified
+  prod promotion PRs. All use
+  `${{ vars.RUNNER || 'ubuntu-latest' }}`. The image publisher now rejects
+  non-main refs, and the prod verifier does not request an OIDC token.
+- Dev/prod overlay patches use JSON patches so environment-value changes do
+  not replace the custom Rollout container list and discard its settings.
+- The prod registration script includes the `monitoring` namespace and scoped
+  access needed by the Prometheus application.
+
+## Verified locally
+
+- `gofmt`, `go test ./...`, and `go vet ./...` passed for the Go demo.
+- `actionlint` passed on the workflows before the last small permission/branch
+  guard edits; rerun it.
+- Kyverno CLI v1.20.0: all nine policy test cases pass; the image policy
+  loads and evaluates against the valid fixture.
+- Kustomize renders the dev and prod overlays with the digest image, readiness
+  probe, security context, and both experiment environment variables intact.
+- Kustomize builds for Argo CD, apps, and policies passed previously; rerun all
+  five paths after final edits.
+- Prometheus chart 31.3.1 was checksum-verified and rendered with the demo
+  scrape target and resource/security settings.
+- `git diff --check` passed before the last workflow edits.
+- The Linux Docker engine is unavailable locally; container build was skipped.
+
+## Commands
+
+Run from the repository root in PowerShell:
+
+```powershell
+Set-Location "C:\Users\harol\Desktop\Cloud Operations\Solo Project\cloud-operations-2627-evaluation-individual-r1001772"
+
+# Go service
+Push-Location demo
+gofmt -l *.go
+go test ./...
+go vet ./...
+Pop-Location
+
+# Render all GitOps and workload Kustomize roots
+kubectl kustomize gitops\argocd
+kubectl kustomize gitops\apps
+kubectl kustomize policies
+kubectl kustomize demo\k8s\overlays\dev
+kubectl kustomize demo\k8s\overlays\prod
+
+# Workflow syntax and whitespace
+actionlint .github\workflows\ci.yml .github\workflows\build-publish.yml .github\workflows\promote-prod.yml
+git diff --check
+
+# Safe prod registration validation only; use the exact current context
+.\scripts\register-vcluster-prod.ps1 -ExpectedContext "YOUR-CLUSTER-CONTEXT" -DryRun
+```
+
+Kyverno CLI test command after installing Kyverno CLI v1.20.0:
+
+```powershell
+Get-ChildItem policies\tests -Directory |
+  Where-Object { Test-Path (Join-Path $_.FullName "kyverno-test.yaml") } |
+  ForEach-Object { kyverno test $_.FullName --require-tests }
+```
+
+## Next steps before merge
+
+1. Rerun `actionlint`, all five Kustomize builds, and `git diff --check`.
+2. Inspect the final diff, then commit/push and open a PR when ready.
+3. In GitHub settings, permit Actions to create pull requests, require the CI
+   check and human review, and ensure the GHCR package can be pulled by the
+   clusters (make it public or configure a pull secret).
+4. After merge, reconcile Argo CD, confirm the first signed image publish, and
+   merge the generated dev-digest PR. Test the dev rollout before dispatching
+   prod promotion with that exact digest.
+5. Complete the two canary rollback experiments, review Kyverno PolicyReports
+   before moving namespace policies from Audit to enforcement, and capture the
+   required assignment evidence/report.
+
+Do not run the normal prod registration command, promote an image, or apply
+cluster changes until the changes are reviewed and the intended cluster context
+is confirmed.
+
+
+===== FILE: README.md =====
+# Cloud Operations baseline
+
+This repository bootstraps a cluster with Argo CD and then uses an Argo CD
+"app of apps" to manage Argo CD itself and the platform components declared in
+Git. After the initial bootstrap, make cluster changes through Git rather than
+installing components by hand.
+
+## Repository layout
+
+```text
+.
+|-- bootstrap.ps1
+|-- bootstrap/
+|   `-- argocd-namespace.yaml
+|-- demo/
+|   |-- Dockerfile
+|   |-- main.go
+|   `-- k8s/
+|       |-- base/
+|       `-- overlays/
+|-- scripts/
+|   `-- register-vcluster-prod.ps1
+|-- policies/
+|   |-- *.yaml (nine CEL ValidatingPolicies and one ImageValidatingPolicy)
+|   `-- tests/
+|       `-- <policy-case>/
+|           `-- kyverno-test.yaml
+`-- gitops/
+    |-- root/
+    |   `-- root-app.yaml
+    |-- apps/
+    |   |-- argocd.yaml
+    |   |-- cluster-dev.yaml
+    |   |-- demo-appset.yaml
+    |   |-- kyverno-appset.yaml
+    |   |-- metrics-server.yaml
+    |   |-- prometheus-appset.yaml
+    |   |-- projects.yaml
+    |   |-- rollouts-appset.yaml
+    |   |-- kustomization.yaml
+    |   `-- vcluster-prod.yaml
+    |-- argocd/
+    |   |-- kustomization.yaml
+    |   `-- resource-limits.yaml
+    `-- projects/
+        `-- platform-projects.yaml
+```
+
+`bootstrap.ps1` installs the pinned Argo CD release and creates the root
+Application. The root Application watches `gitops/apps`; that directory
+declares child Applications, including the Application that installs the
+AppProjects from `gitops/projects`. Those projects separate platform
+infrastructure from dev and prod workloads and constrain workload destinations.
+The Argo CD child Application reconciles the pinned Argo CD install manifest,
+so the bootstrap installation is subsequently managed from Git. The Dex and
+notifications components are disabled, and resource requests and limits are
+set for the application controller and repo server. A `LimitRange` is applied
+before Argo CD starts and then managed by Argo CD; it supplies default CPU and
+memory requests and limits to containers in the `argocd` namespace.
+
+The bootstrap namespace manifest enforces Pod Security `restricted` and also
+sets `audit` and `warn` to `restricted`. After changing bootstrap-managed
+namespace labels, rerun the bootstrap script with the exact current context to
+apply them; Git alone does not reconcile the bootstrap namespace.
+
+The `cluster-dev.yaml` Secret registers the local cluster with Argo CD under
+the `dev` label for later ApplicationSet selection. It contains connection
+metadata only, not cluster credentials. `metrics-server.yaml` installs the
+pinned Metrics Server chart on the host cluster; this supplies the Kubernetes
+Metrics API used by `kubectl top` and resource-based HPAs. It does not provide
+Prometheus history or replace Prometheus for rollout analysis.
+
+`vcluster-prod.yaml` defines a pinned vcluster as the logical `prod` cluster.
+It runs on the same host node as the `dev` cluster, so it adds isolation but
+not capacity or a separate failure domain. The chart and OSS image are pinned
+to v0.38.0 and uses the chart's deployed etcd backend because embedded etcd is
+not available in the OSS image. The vcluster has a 256 MiB request and 768 MiB
+memory limit; etcd has a 128 MiB request and 256 MiB limit. Keep the namespace
+in Pod Security audit/warn mode: the vcluster control-plane container runs as
+UID 0, so restricted enforcement would block its next pod replacement. This is
+a documented platform exception; the workload namespaces should still move to
+enforce after audit findings are resolved.
+
+`rollouts-appset.yaml` uses the `env=dev` and `env=prod` cluster labels to
+install a resource-capped Argo Rollouts controller in both environments.
+The dashboard is disabled. Prod uses Argo CD's legacy diff for this Application
+because the vcluster API was dropping connections during server-side diff
+dry-runs; Server-Side Apply remains enabled for synchronization. Re-enable
+server-side diff only after verifying it is stable against the vcluster. The
+Gateway API traffic-router plugin is a separate follow-up; do not treat this
+controller installation alone as exact canary traffic splitting.
+
+After the `vcluster-prod` Application is Healthy, register it with Argo CD:
+
+```powershell
+.\scripts\register-vcluster-prod.ps1 -ExpectedContext "YOUR-CLUSTER-CONTEXT" -DryRun
+.\scripts\register-vcluster-prod.ps1 -ExpectedContext "YOUR-CLUSTER-CONTEXT"
+```
+
+For a normal registration, the script checks the context and vcluster health,
+validates the service and certificate, and waits for the forwarded API to
+become ready with the expected TLS server name. It creates a restricted
+ServiceAccount for Argo CD and stores its token in the `cluster-prod` Secret
+directly in `argocd`; the account has namespaced permissions in the declared
+workload namespaces (`demo-prod`, `argo-rollouts`, `kyverno`, and `monitoring`)
+and cluster-level permissions only for the Rollouts CRDs/RBAC resources and
+namespace metadata. Argo CD watches only those workload namespaces in prod,
+and `resource.respectRBAC` prevents inaccessible cluster-scoped resource
+types from breaking its cache. These runtime credentials are never written to
+Git. `-DryRun` server-side validates the generated cluster Secret without
+creating it and does not test a connection to the vcluster API or create/test
+the scoped deployer ServiceAccount. The optional
+`-UseAdminClientCert` switch registers the cluster using the generated vcluster
+admin client certificate instead of creating and using the scoped deployer
+ServiceAccount; use it only when that broader credential is intended.
+
+## Prerequisites
+
+- A Kubernetes cluster and a kubeconfig for your own cluster.
+- `kubectl` installed and available on `PATH`.
+- This repository pushed to its GitHub `main` branch before bootstrapping.
+- For a private repository, a GitHub token with read-only access to this
+  repository.
+
+Verify the cluster and current context in Omni before running the bootstrap.
+Do not use another student's network address or workload. The lab nodes share a
+network; avoid `hostNetwork` on port 80 because Envoy uses it. Keep resource
+requests and limits appropriate for the lab's 2 CPU / 8 GB capacity.
+
+## Bootstrap
+
+From the repository root in PowerShell, substitute the exact context name shown
+by `kubectl config current-context`:
+
+```powershell
+.\bootstrap.ps1 -ExpectedContext "YOUR-CLUSTER-CONTEXT"
+```
+
+The script refuses to run unless the current context exactly matches the
+expected context. It creates the `argocd` namespace, applies the pinned Argo CD
+v3.6.3 install manifest, and creates the root Application. These operations are
+safe to repeat if bootstrap is interrupted.
+
+For a private GitHub repository, use:
+
+```powershell
+.\bootstrap.ps1 -ExpectedContext "YOUR-CLUSTER-CONTEXT" -PrivateRepository
+```
+
+The script prompts for your GitHub username and token, then creates the
+repository credential Secret directly in the cluster. The token is not written
+to this repository. Do not put credentials in Git.
+
+## Verify
+
+```powershell
+kubectl -n argocd get applications
+kubectl -n argocd get pods
+```
+
+Wait for `platform-root` and `argocd` to report `Synced` and `Healthy`. To
+verify that the baseline is reproducible, rebuild or reset your own cluster
+when permitted, then run the same bootstrap command and confirm Argo CD
+reconciles from Git without manually installing components afterward.
+
+## Add platform components
+
+`kyverno-appset.yaml` installs Kyverno chart 3.10.0, nine CEL
+ValidatingPolicies, and one ImageValidatingPolicy in both registered
+environments. The CEL policies are scoped to `demo-dev` and `demo-prod`; they
+check privileged and host-namespace use, non-root execution, immutable images
+and approved registries, health probes, resource requests/limits, and dropped
+Linux capabilities. They start in Audit mode so PolicyReports can be reviewed
+without blocking workloads. The image policy denies unsigned demo images and
+requires signed SLSA provenance from the main-branch build workflow. The CI
+workflow runs positive and negative Kyverno CLI tests for the nine CEL
+policies.
+
+`prometheus-appset.yaml` installs Prometheus chart 31.3.1 in both environments.
+Optional exporters and Alertmanager are disabled, retention is limited to two
+days, and the resource requests are capped for the shared lab node. It scrapes
+the demo service's `/metrics` endpoint for later Rollouts analysis. The new
+`kyverno` and `monitoring` namespaces start with Pod Security audit/warn labels;
+move them to `enforce=restricted` only after their audit findings are checked.
+
+`demo-appset.yaml` deploys the demo as an Argo Rollout into `demo-dev` and
+`demo-prod`. The canary uses Prometheus error-rate and retained-memory
+measurements to abort a failing revision. The workload namespaces enforce the
+restricted Pod Security Standard; the platform operator namespaces remain in
+audit/warn until their audit findings are checked.
+
+Both platform ApplicationSets and the demo ApplicationSet select the
+`env=dev` and `env=prod` cluster labels. They are Git-managed and should be
+allowed to reconcile normally; do not install these charts manually.
+
+## Image delivery and promotion
+
+`ci.yml` uses `${{ vars.RUNNER || 'ubuntu-latest' }}`, cancels superseded runs,
+and validates Go, Kustomize, and policy tests. The image workflow runs only on
+`main` (or when manually dispatched on `main`): it builds the demo image,
+publishes a commit-SHA tag to GHCR, records the immutable digest, signs it
+keylessly with Cosign, and publishes SLSA build provenance. It then opens a PR
+updating the dev overlay digest. Argo CD deploys the dev digest only after
+that PR is reviewed and merged.
+
+After the digest has been verified in dev, run the **Promote demo image to
+prod** workflow from the Actions tab with the exact `sha256:...` digest. It
+verifies the signature and provenance before opening a separate PR for the
+prod overlay. Do not edit the prod digest directly. Neither workflow has
+Kubernetes credentials.
+
+GHCR must allow the cluster to pull the demo image. Make the package public
+after its first successful publish, or provide a separately managed pull
+secret. Enable GitHub Actions to create pull requests, and configure branch
+protection for `main` to require the `CI / Tests and manifest validation`
+check and a human review for digest-promotion PRs. The generated PR workflow
+dispatches CI explicitly because PRs created with `GITHUB_TOKEN` do not
+automatically trigger `pull_request` workflows.
+
+The initial overlay digest is a placeholder until the first main-branch image
+build produces a signed image. After merging the application manifests, the
+Rollout will remain blocked/unhealthy until the generated dev-digest PR is
+merged; this is expected for that one-time bootstrap.
+
+### Canary failure experiments
+
+For each experiment, change only the corresponding value in
+`demo/k8s/overlays/dev/rollout-patch.yaml`, open and merge a PR, then send
+traffic to `demo-dev` while the canary is progressing:
+
+- Error-rate rollback: set `ERROR_RATE_PERCENT` to `"50"`.
+- Memory-leak rollback: set `LEAK_BYTES_PER_SECOND` to `"1048576"`.
+
+Port-forward the service with
+`kubectl --context YOUR-DEV-CONTEXT -n demo-dev port-forward service/demo 18080:8080`,
+then send requests to `http://127.0.0.1:18080/`. Observe the Rollout and its
+analysis runs with `kubectl --context YOUR-DEV-CONTEXT -n demo-dev get rollout,analysisruns`.
+After collecting the failed analysis and rollback state, revert the experiment
+value through another PR. Do not apply a manual patch to the live cluster.
+
+After merging the Metrics Server Application through Git, verify it with:
+
+```powershell
+kubectl get apiservice v1beta1.metrics.k8s.io
+kubectl top nodes
+kubectl top pods -A
+```
+
+The lab's Talos kubelet certificate currently fails IP SAN validation from
+Metrics Server. The chart therefore sets `--kubelet-insecure-tls` so metrics
+can be collected. This disables verification of kubelet serving certificates
+and is a lab-specific exception, not a production setting. Remove it if the
+kubelet certificate is corrected to validate for the node address.
+
+## Recovery
+
+If bootstrap or reconciliation fails, first check your cluster status in Omni,
+then inspect the exact `kubectl` error and Argo CD application events. If the
+cluster itself is unavailable, contact your lecturer with the cluster name,
+what you tried, and the exact error message.
+
+
+===== FILE: bootstrap.ps1 =====
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$ExpectedContext,
+
+    [switch]$PrivateRepository
+)
+
+$ErrorActionPreference = "Stop"
+
+$argocdVersion = "v3.6.3"
+$repoUrl = "https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git"
+$argocdInstallUrl = "https://raw.githubusercontent.com/argoproj/argo-cd/$argocdVersion/manifests/install.yaml"
+
+if (-not (Get-Command kubectl -ErrorAction SilentlyContinue)) {
+    throw "kubectl was not found. Install kubectl and ensure it is on PATH."
+}
+
+$currentContext = (& kubectl config current-context).Trim()
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not read the current kubectl context. Check your kubeconfig."
+}
+if ($currentContext -ne $ExpectedContext) {
+    throw "Current context '$currentContext' does not match -ExpectedContext '$ExpectedContext'. Select and verify your cluster context, then retry."
+}
+
+function Invoke-Kubectl {
+    param([Parameter(Mandatory = $true)][string[]]$CommandArgs)
+
+    & kubectl --context $ExpectedContext @CommandArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "kubectl failed: kubectl --context $ExpectedContext $($CommandArgs -join ' ')"
+    }
+}
+
+Write-Host "Bootstrapping cluster context: $ExpectedContext"
+Invoke-Kubectl -CommandArgs @("get", "--raw=/readyz")
+Invoke-Kubectl -CommandArgs @("apply", "--server-side", "--field-manager=bootstrap", "-f", (Join-Path $PSScriptRoot "bootstrap\argocd-namespace.yaml"))
+Invoke-Kubectl -CommandArgs @("apply", "--server-side", "--force-conflicts", "--field-manager=bootstrap", "-f", (Join-Path $PSScriptRoot "gitops\argocd\resource-limits.yaml"))
+Invoke-Kubectl -CommandArgs @("apply", "--server-side", "--force-conflicts", "-n", "argocd", "-f", $argocdInstallUrl)
+
+if ($PrivateRepository) {
+    $username = Read-Host "GitHub username"
+    $secureToken = Read-Host "GitHub token (read-only access to this repository)" -AsSecureString
+    $tokenPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
+    try {
+        $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($tokenPointer)
+    }
+    finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($tokenPointer)
+    }
+
+    $repositorySecret = @{
+        apiVersion = "v1"
+        kind = "Secret"
+        metadata = @{
+            name = "cloudops-repository"
+            namespace = "argocd"
+            labels = @{ "argocd.argoproj.io/secret-type" = "repository" }
+        }
+        type = "Opaque"
+        stringData = @{
+            type = "git"
+            url = $repoUrl
+            username = $username
+            password = $token
+        }
+    } | ConvertTo-Json -Depth 6
+    $repositorySecret | & kubectl --context $ExpectedContext apply --server-side --field-manager=bootstrap -f -
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not configure the private GitHub repository credentials."
+    }
+    $token = $null
+    $repositorySecret = $null
+}
+
+Invoke-Kubectl -CommandArgs @("apply", "--server-side", "--force-conflicts", "--field-manager=bootstrap", "-f", (Join-Path $PSScriptRoot "gitops\root\root-app.yaml"))
+
+Write-Host "Bootstrap submitted. Argo CD will reconcile the applications from Git."
+
+
+
+
+# param(
+#     [Parameter(Mandatory = $true)]
+#     [string]$ExpectedContext,
+
+#     [switch]$PrivateRepository
+# )
+
+# $ErrorActionPreference = "Stop"
+
+# $argocdVersion = "v3.6.3"
+# $repoUrl = "https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git"
+# $argocdInstallUrl = "https://raw.githubusercontent.com/argoproj/argo-cd/$argocdVersion/manifests/install.yaml"
+
+# if (-not (Get-Command kubectl -ErrorAction SilentlyContinue)) {
+#     throw "kubectl was not found. Install kubectl and ensure it is on PATH."
+# }
+
+# $currentContext = (& kubectl config current-context).Trim()
+# if ($LASTEXITCODE -ne 0) {
+#     throw "Could not read the current kubectl context. Check your kubeconfig."
+# }
+# if ($currentContext -ne $ExpectedContext) {
+#     throw "Current context '$currentContext' does not match -ExpectedContext '$ExpectedContext'. Select and verify your cluster context, then retry."
+# }
+
+# function Invoke-Kubectl {
+#     param([Parameter(Mandatory = $true)][string[]]$CommandArgs)
+
+#     & kubectl --context $ExpectedContext @CommandArgs
+#     if ($LASTEXITCODE -ne 0) {
+#         throw "kubectl failed: kubectl --context $ExpectedContext $($CommandArgs -join ' ')"
+#     }
+# }
+
+# Write-Host "Bootstrapping cluster context: $ExpectedContext"
+# Invoke-Kubectl -CommandArgs @("get", "--raw=/readyz")
+# Invoke-Kubectl -CommandArgs @("apply", "-f", (Join-Path $PSScriptRoot "bootstrap\argocd-namespace.yaml"))
+# Invoke-Kubectl -CommandArgs @("apply", "-f", (Join-Path $PSScriptRoot "gitops\argocd\resource-limits.yaml"))
+# Invoke-Kubectl -CommandArgs @("apply", "--server-side", "--force-conflicts", "-n", "argocd", "-f", $argocdInstallUrl)
+
+# if ($PrivateRepository) {
+#     $username = Read-Host "GitHub username"
+#     $secureToken = Read-Host "GitHub token (read-only access to this repository)" -AsSecureString
+#     $tokenPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
+#     try {
+#         $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($tokenPointer)
+#     }
+#     finally {
+#         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($tokenPointer)
+#     }
+
+#     $repositorySecret = @{
+#         apiVersion = "v1"
+#         kind = "Secret"
+#         metadata = @{
+#             name = "cloudops-repository"
+#             namespace = "argocd"
+#             labels = @{ "argocd.argoproj.io/secret-type" = "repository" }
+#         }
+#         type = "Opaque"
+#         stringData = @{
+#             type = "git"
+#             url = $repoUrl
+#             username = $username
+#             password = $token
+#         }
+#     } | ConvertTo-Json -Depth 6
+#     $repositorySecret | & kubectl --context $ExpectedContext apply -f -
+#     if ($LASTEXITCODE -ne 0) {
+#         throw "Could not configure the private GitHub repository credentials."
+#     }
+#     $token = $null
+#     $repositorySecret = $null
+# }
+
+# Invoke-Kubectl -CommandArgs @("apply", "-f", (Join-Path $PSScriptRoot "gitops\root\root-app.yaml"))
+
+# Write-Host "Bootstrap submitted. Argo CD will reconcile the applications from Git."
+
+
+===== FILE: bootstrap/argocd-namespace.yaml =====
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: argocd
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+
+===== FILE: demo/.dockerignore =====
+.git
+*.md
+
+
+===== FILE: demo/Dockerfile =====
+FROM golang:1.27.5-alpine AS build
+
+WORKDIR /src
+COPY go.mod ./
+COPY *.go ./
+RUN go test ./...
+ARG BUILD_VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.buildVersion=${BUILD_VERSION}" -o /out/demo .
+
+FROM gcr.io/distroless/static-debian12:nonroot
+
+COPY --from=build /out/demo /demo
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/demo"]
+
+
+===== FILE: demo/go.mod =====
+module github.com/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo
+
+go 1.27.0
+
+
+===== FILE: demo/k8s/base/analysis-templates.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: demo-error-rate
+spec:
+  metrics:
+    - name: http-error-rate
+      interval: 30s
+      count: 3
+      failureLimit: 1
+      inconclusiveLimit: 1
+      successCondition: len(result) > 0 && result[0] < 0.05
+      provider:
+        prometheus:
+          address: http://prometheus-server.monitoring.svc.cluster.local
+          query: |
+            (
+              sum(rate(demo_http_requests_total{status_code="500"}[2m])) /
+              clamp_min(sum(rate(demo_http_requests_total[2m])), 0.001)
+            ) or vector(0)
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: demo-memory-limit
+spec:
+  metrics:
+    - name: retained-memory
+      interval: 30s
+      count: 3
+      failureLimit: 1
+      inconclusiveLimit: 1
+      successCondition: len(result) > 0 && result[0] < 33554432
+      provider:
+        prometheus:
+          address: http://prometheus-server.monitoring.svc.cluster.local
+          query: max(demo_retained_memory_bytes) or vector(0)
+
+
+===== FILE: demo/k8s/base/kustomization.yaml =====
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - analysis-templates.yaml
+  - rollout.yaml
+  - service.yaml
+
+
+===== FILE: demo/k8s/base/rollout.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: demo
+spec:
+  replicas: 3
+  revisionHistoryLimit: 3
+  progressDeadlineSeconds: 600
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: demo
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: demo
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: demo
+          image: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: ERROR_RATE_PERCENT
+              value: "0"
+            - name: LEAK_BYTES_PER_SECOND
+              value: "0"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+  strategy:
+    canary:
+      maxSurge: 1
+      maxUnavailable: 0
+      steps:
+        - setWeight: 20
+        - pause:
+            duration: 30s
+        - analysis:
+            templates:
+              - templateName: demo-error-rate
+              - templateName: demo-memory-limit
+        - setWeight: 50
+        - pause:
+            duration: 30s
+        - analysis:
+            templates:
+              - templateName: demo-error-rate
+              - templateName: demo-memory-limit
+        - setWeight: 100
+
+
+===== FILE: demo/k8s/base/service.yaml =====
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo
+spec:
+  selector:
+    app.kubernetes.io/name: demo
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+
+
+===== FILE: demo/k8s/overlays/dev/kustomization.yaml =====
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+images:
+  - name: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+patches:
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: Rollout
+      name: demo
+    path: rollout-patch.yaml
+
+
+===== FILE: demo/k8s/overlays/dev/rollout-patch.yaml =====
+- op: replace
+  path: /spec/template/spec/containers/0/env/0/value
+  value: "0"
+- op: replace
+  path: /spec/template/spec/containers/0/env/1/value
+  value: "0"
+
+
+===== FILE: demo/k8s/overlays/prod/kustomization.yaml =====
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+images:
+  - name: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+patches:
+  - target:
+      group: argoproj.io
+      version: v1alpha1
+      kind: Rollout
+      name: demo
+    path: rollout-patch.yaml
+
+
+===== FILE: demo/k8s/overlays/prod/rollout-patch.yaml =====
+- op: replace
+  path: /spec/template/spec/containers/0/env/0/value
+  value: "0"
+- op: replace
+  path: /spec/template/spec/containers/0/env/1/value
+  value: "0"
+
+
+===== FILE: demo/main.go =====
+package main
+
+import (
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	maxLeakBytes = 64 << 20
+	maxLeakRate  = 1 << 20
+)
+
+var buildVersion = "dev"
+
+type config struct {
+	version            string
+	errorRatePercent   int
+	leakBytesPerSecond int
+}
+
+type application struct {
+	config             config
+	requestSequence    atomic.Uint64
+	successfulRequests atomic.Uint64
+	failedRequests     atomic.Uint64
+	retainedBytes      atomic.Int64
+	leakMu             sync.Mutex
+	leakChunks         [][]byte
+}
+
+func loadConfig(getenv func(string) string) (config, error) {
+	cfg := config{version: getenv("APP_VERSION")}
+	if cfg.version == "" {
+		cfg.version = buildVersion
+	}
+
+	errorRate, err := readBoundedInt(getenv, "ERROR_RATE_PERCENT", 0, 100)
+	if err != nil {
+		return config{}, err
+	}
+	cfg.errorRatePercent = errorRate
+
+	leakRate, err := readBoundedInt(getenv, "LEAK_BYTES_PER_SECOND", 0, maxLeakRate)
+	if err != nil {
+		return config{}, err
+	}
+	cfg.leakBytesPerSecond = leakRate
+	return cfg, nil
+}
+
+func readBoundedInt(getenv func(string) string, name string, minValue, maxValue int) (int, error) {
+	value := getenv(name)
+	if value == "" {
+		return 0, nil
+	}
+
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer: %w", name, err)
+	}
+	if parsed < minValue || parsed > maxValue {
+		return 0, fmt.Errorf("%s must be between %d and %d", name, minValue, maxValue)
+	}
+	return parsed, nil
+}
+
+func newApplication(cfg config) *application {
+	return &application{config: cfg}
+}
+
+func (a *application) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", healthHandler)
+	mux.HandleFunc("/readyz", healthHandler)
+	mux.HandleFunc("/metrics", a.metricsHandler)
+	mux.HandleFunc("/", a.rootHandler)
+	return mux
+}
+
+func healthHandler(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok\n"))
+}
+
+func (a *application) rootHandler(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	w.Header().Set("X-App-Version", a.config.version)
+	requestNumber := a.requestSequence.Add(1)
+	if requestFails(requestNumber, a.config.errorRatePercent) {
+		a.failedRequests.Add(1)
+		http.Error(w, "injected error", http.StatusInternalServerError)
+		return
+	}
+
+	a.successfulRequests.Add(1)
+	if _, err := fmt.Fprintf(w, "cloud operations demo (%s)\n", a.config.version); err != nil {
+		log.Printf("write response: %v", err)
+	}
+}
+
+func requestFails(requestNumber uint64, errorRatePercent int) bool {
+	// Distribute failures evenly so short canary samples reflect the configured rate.
+	requestPosition := (requestNumber - 1) % 100
+	rate := uint64(errorRatePercent)
+	return (requestPosition+1)*rate/100 > requestPosition*rate/100
+}
+
+func (a *application) metricsHandler(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	_, err := fmt.Fprintf(w, `# HELP demo_http_requests_total HTTP requests by response status.
+# TYPE demo_http_requests_total counter
+demo_http_requests_total{status_code="200"} %d
+demo_http_requests_total{status_code="500"} %d
+# HELP demo_retained_memory_bytes Memory retained by the bounded leak experiment.
+# TYPE demo_retained_memory_bytes gauge
+demo_retained_memory_bytes %d
+`, a.successfulRequests.Load(), a.failedRequests.Load(), a.retainedBytes.Load())
+	if err != nil {
+		log.Printf("write metrics: %v", err)
+	}
+}
+
+func (a *application) addLeakBytes(size int) {
+	if size <= 0 {
+		return
+	}
+
+	a.leakMu.Lock()
+	defer a.leakMu.Unlock()
+
+	remaining := maxLeakBytes - int(a.retainedBytes.Load())
+	if remaining <= 0 {
+		return
+	}
+	if size > remaining {
+		size = remaining
+	}
+
+	chunk := make([]byte, size)
+	for i := 0; i < len(chunk); i += 4096 {
+		chunk[i] = 1
+	}
+	a.leakChunks = append(a.leakChunks, chunk)
+	a.retainedBytes.Add(int64(size))
+}
+
+func (a *application) runLeakExperiment() {
+	if a.config.leakBytesPerSecond == 0 {
+		return
+	}
+
+	ticker := time.NewTicker(time.Second)
+	go func() {
+		for range ticker.C {
+			a.addLeakBytes(a.config.leakBytesPerSecond)
+		}
+	}()
+}
+
+func main() {
+	cfg, err := loadConfig(os.Getenv)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	app := newApplication(cfg)
+	app.runLeakExperiment()
+
+	server := &http.Server{
+		Addr:              ":8080",
+		Handler:           app.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	log.Printf("starting demo version=%s", cfg.version)
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}
+
+
+===== FILE: demo/main_test.go =====
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestLoadConfigRejectsOutOfRangeValues(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "negative error rate", env: map[string]string{"ERROR_RATE_PERCENT": "-1"}},
+		{name: "error rate over 100", env: map[string]string{"ERROR_RATE_PERCENT": "101"}},
+		{name: "invalid leak rate", env: map[string]string{"LEAK_BYTES_PER_SECOND": "large"}},
+		{name: "leak rate over cap", env: map[string]string{"LEAK_BYTES_PER_SECOND": "1048577"}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			_, err := loadConfig(func(key string) string { return testCase.env[key] })
+			if err == nil {
+				t.Fatal("loadConfig() succeeded for invalid configuration")
+			}
+		})
+	}
+}
+
+func TestRootHandlerReportsInjectedErrorsAndMetrics(t *testing.T) {
+	app := newApplication(config{version: "test", errorRatePercent: 20})
+	handler := app.handler()
+
+	for i := 0; i < 10; i++ {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+		wantStatus := http.StatusOK
+		if i == 4 || i == 9 {
+			wantStatus = http.StatusInternalServerError
+		}
+		if response.Code != wantStatus {
+			t.Fatalf("request %d: got status %d, want %d", i+1, response.Code, wantStatus)
+		}
+	}
+
+	metrics := httptest.NewRecorder()
+	handler.ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := metrics.Body.String()
+	if !strings.Contains(body, `demo_http_requests_total{status_code="200"} 8`) {
+		t.Fatalf("metrics missing successful request count: %s", body)
+	}
+	if !strings.Contains(body, `demo_http_requests_total{status_code="500"} 2`) {
+		t.Fatalf("metrics missing failed request count: %s", body)
+	}
+}
+
+func TestHealthEndpointsDoNotAffectRequestMetrics(t *testing.T) {
+	app := newApplication(config{version: "test"})
+	handler := app.handler()
+
+	for _, path := range []string{"/healthz", "/readyz"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s: got status %d, want %d", path, response.Code, http.StatusOK)
+		}
+	}
+
+	metrics := httptest.NewRecorder()
+	handler.ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(metrics.Body.String(), `demo_http_requests_total{status_code="200"} 0`) {
+		t.Fatalf("health checks were counted as application traffic: %s", metrics.Body.String())
+	}
+}
+
+func TestLeakExperimentIsBounded(t *testing.T) {
+	app := newApplication(config{})
+	app.addLeakBytes(maxLeakBytes + 1)
+
+	if got := app.retainedBytes.Load(); got != maxLeakBytes {
+		t.Fatalf("retained bytes = %d, want cap %d", got, maxLeakBytes)
+	}
+}
+
+
+===== FILE: gitops/apps/argocd.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: argocd
+  namespace: argocd
+spec:
+  project: platform
+  source:
+    repoURL: https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git
+    targetRevision: main
+    path: gitops/argocd
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true
+
+===== FILE: gitops/apps/cluster-dev.yaml =====
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cluster-dev
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: cluster
+    env: dev
+type: Opaque
+stringData:
+  name: dev
+  server: https://kubernetes.default.svc
+  config: |
+    {"tlsClientConfig":{"insecure":false}}
+
+
+===== FILE: gitops/apps/demo-appset.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: demo
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - clusters:
+        selector:
+          matchExpressions:
+            - key: env
+              operator: In
+              values:
+                - dev
+                - prod
+  template:
+    metadata:
+      name: demo-{{.metadata.labels.env}}
+    spec:
+      project: apps-{{.metadata.labels.env}}
+      source:
+        repoURL: https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git
+        targetRevision: main
+        path: demo/k8s/overlays/{{.metadata.labels.env}}
+      destination:
+        server: '{{.server}}'
+        namespace: demo-{{.metadata.labels.env}}
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        managedNamespaceMetadata:
+          labels:
+            cloud-operations.ucll/policy-scope: demo-workloads
+            pod-security.kubernetes.io/enforce: restricted
+            pod-security.kubernetes.io/enforce-version: latest
+            pod-security.kubernetes.io/audit: restricted
+            pod-security.kubernetes.io/audit-version: latest
+            pod-security.kubernetes.io/warn: restricted
+            pod-security.kubernetes.io/warn-version: latest
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
+
+
+===== FILE: gitops/apps/kustomization.yaml =====
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - argocd.yaml
+  - cluster-dev.yaml
+  - demo-appset.yaml
+  - kyverno-appset.yaml
+  - metrics-server.yaml
+  - prometheus-appset.yaml
+  - projects.yaml
+  - rollouts-appset.yaml
+  - vcluster-prod.yaml
+
+
+===== FILE: gitops/apps/kyverno-appset.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: kyverno
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - clusters:
+        selector:
+          matchExpressions:
+            - key: env
+              operator: In
+              values:
+                - dev
+                - prod
+  template:
+    metadata:
+      name: kyverno-{{.metadata.labels.env}}
+    spec:
+      project: platform
+      sources:
+        - repoURL: https://kyverno.github.io/kyverno/
+          chart: kyverno
+          targetRevision: 3.10.0
+          helm:
+            valuesObject:
+              admissionController:
+                replicas: 1
+                initContainer:
+                  resources:
+                    requests:
+                      cpu: 10m
+                      memory: 32Mi
+                    limits:
+                      memory: 64Mi
+                container:
+                  resources:
+                    requests:
+                      cpu: 50m
+                      memory: 96Mi
+                    limits:
+                      memory: 256Mi
+              backgroundController:
+                replicas: 1
+                resources:
+                  requests:
+                    cpu: 15m
+                    memory: 48Mi
+                  limits:
+                    memory: 128Mi
+              cleanupController:
+                enabled: false
+              reportsController:
+                replicas: 1
+                resources:
+                  requests:
+                    cpu: 15m
+                    memory: 48Mi
+                  limits:
+                    memory: 128Mi
+        - repoURL: https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git
+          targetRevision: main
+          path: policies
+      destination:
+        server: '{{.server}}'
+        namespace: kyverno
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        managedNamespaceMetadata:
+          labels:
+            pod-security.kubernetes.io/audit: restricted
+            pod-security.kubernetes.io/audit-version: latest
+            pod-security.kubernetes.io/warn: restricted
+            pod-security.kubernetes.io/warn-version: latest
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
+
+
+===== FILE: gitops/apps/metrics-server.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: metrics-server
+  namespace: argocd
+spec:
+  project: platform
+  source:
+    repoURL: https://kubernetes-sigs.github.io/metrics-server/
+    chart: metrics-server
+    targetRevision: 3.14.0
+    helm:
+      valuesObject:
+        args:
+          - --kubelet-insecure-tls
+        resources:
+          requests:
+            cpu: 25m
+            memory: 48Mi
+          limits:
+            memory: 96Mi
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kube-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true
+
+===== FILE: gitops/apps/projects.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: argocd-projects
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git
+    targetRevision: main
+    path: gitops/projects
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true
+
+===== FILE: gitops/apps/prometheus-appset.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: prometheus
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - clusters:
+        selector:
+          matchExpressions:
+            - key: env
+              operator: In
+              values:
+                - dev
+                - prod
+  template:
+    metadata:
+      name: prometheus-{{.metadata.labels.env}}
+    spec:
+      project: platform
+      source:
+        repoURL: https://prometheus-community.github.io/helm-charts
+        chart: prometheus
+        targetRevision: 31.3.1
+        helm:
+          releaseName: prometheus
+          valuesObject:
+            alertmanager:
+              enabled: false
+            rbac:
+              create: false
+            kube-state-metrics:
+              enabled: false
+            prometheus-node-exporter:
+              enabled: false
+            prometheus-pushgateway:
+              enabled: false
+            server:
+              replicaCount: 1
+              global:
+                scrape_interval: 10s
+                scrape_timeout: 5s
+                evaluation_interval: 15s
+              retention: 2d
+              persistentVolume:
+                enabled: false
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 250m
+                  memory: 512Mi
+              securityContext:
+                runAsUser: 65534
+                runAsGroup: 65534
+                runAsNonRoot: true
+                fsGroup: 65534
+                seccompProfile:
+                  type: RuntimeDefault
+              containerSecurityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+            scrapeConfigs:
+              kubernetes-api-servers: { enabled: false }
+              kubernetes-nodes: { enabled: false }
+              kubernetes-nodes-cadvisor: { enabled: false }
+              kubernetes-service-endpoints: { enabled: false }
+              kubernetes-service-endpoints-slow: { enabled: false }
+              prometheus-pushgateway: { enabled: false }
+              kubernetes-services: { enabled: false }
+              kubernetes-pods: { enabled: false }
+              kubernetes-pods-slow: { enabled: false }
+            serverFiles:
+              prometheus.yml:
+                scrape_configs:
+                  - job_name: cloud-operations-demo
+                    metrics_path: /metrics
+                    static_configs:
+                      - targets:
+                          - demo.demo-{{.metadata.labels.env}}.svc.cluster.local:8080
+      destination:
+        server: '{{.server}}'
+        namespace: monitoring
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        managedNamespaceMetadata:
+          labels:
+            pod-security.kubernetes.io/audit: restricted
+            pod-security.kubernetes.io/audit-version: latest
+            pod-security.kubernetes.io/warn: restricted
+            pod-security.kubernetes.io/warn-version: latest
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
+
+
+===== FILE: gitops/apps/rollouts-appset.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: argo-rollouts
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions:
+    - missingkey=error
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    - clusters:
+        selector:
+          matchExpressions:
+            - key: env
+              operator: In
+              values:
+                - dev
+                - prod
+  template:
+    metadata:
+      name: argo-rollouts-{{.name}}
+      annotations:
+        argocd.argoproj.io/compare-options: '{{ if eq .metadata.labels.env "prod" }}ServerSideDiff=false{{ else }}ServerSideDiff=true{{ end }}'
+    spec:
+      project: platform
+      source:
+        repoURL: https://argoproj.github.io/argo-helm
+        chart: argo-rollouts
+        targetRevision: 2.43.12
+        helm:
+          valuesObject:
+            controller:
+              replicas: 1
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 64Mi
+                limits:
+                  memory: 128Mi
+            dashboard:
+              enabled: false
+      destination:
+        server: '{{.server}}'
+        namespace: argo-rollouts
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        managedNamespaceMetadata:
+          labels:
+            pod-security.kubernetes.io/enforce: restricted
+            pod-security.kubernetes.io/enforce-version: latest
+            pod-security.kubernetes.io/audit: restricted
+            pod-security.kubernetes.io/audit-version: latest
+            pod-security.kubernetes.io/warn: restricted
+            pod-security.kubernetes.io/warn-version: latest
+        syncOptions:
+          - CreateNamespace=true
+          - ServerSideApply=true
+
+===== FILE: gitops/apps/vcluster-prod.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: vcluster-prod
+  namespace: argocd
+spec:
+  project: platform
+  source:
+    repoURL: https://charts.loft.sh
+    chart: vcluster
+    targetRevision: 0.38.0
+    helm:
+      releaseName: prod
+      valuesObject:
+        controlPlane:
+          backingStore:
+            etcd:
+              deploy:
+                enabled: true
+                statefulSet:
+                  resources:
+                    requests:
+                      cpu: 20m
+                      memory: 128Mi
+                    limits:
+                      memory: 256Mi
+          distro:
+            k8s:
+              controllerManager:
+                extraArgs:
+                  - --leader-elect-renew-deadline=30s
+                  - --leader-elect-lease-duration=45s
+                  - --leader-elect-retry-period=5s
+          statefulSet:
+            image:
+              repository: loft-sh/vcluster-oss
+              tag: 0.38.0
+            resources:
+              requests:
+                cpu: 100m
+                memory: 256Mi
+              limits:
+                memory: 768Mi
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: vcluster-prod
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    managedNamespaceMetadata:
+      labels:
+        pod-security.kubernetes.io/audit: restricted
+        pod-security.kubernetes.io/audit-version: latest
+        pod-security.kubernetes.io/warn: restricted
+        pod-security.kubernetes.io/warn-version: latest
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+
+===== FILE: gitops/argocd/kustomization.yaml =====
+# apiVersion: kustomize.config.k8s.io/v1beta1
+# kind: Kustomization
+# resources:
+#   - resource-limits.yaml
+#   - https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.3/manifests/install.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - resource-limits.yaml
+  - https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.3/manifests/install.yaml
+
+patches:
+  - target:
+      kind: Deployment
+      name: argocd-dex-server
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 0
+  - target:
+      kind: Deployment
+      name: argocd-notifications-controller
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 0
+  - target:
+      kind: StatefulSet
+      name: argocd-application-controller
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            memory: 512Mi
+  - target:
+      kind: Deployment
+      name: argocd-repo-server
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/resources
+        value:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            memory: 384Mi
+  - target:
+      kind: ConfigMap
+      name: argocd-cm
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: argocd-cm
+      data:
+        resource.respectRBAC: normal
+
+===== FILE: gitops/argocd/resource-limits.yaml =====
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: argocd-container-defaults
+  namespace: argocd
+spec:
+  limits:
+    - type: Container
+      default:
+        memory: 256Mi
+      defaultRequest:
+        cpu: 25m
+        memory: 64Mi
+
+
+
+# apiVersion: v1
+# kind: LimitRange
+# metadata:
+#   name: argocd-container-defaults
+#   namespace: argocd
+# spec:
+#   limits:
+#     - type: Container
+#       default:
+#         cpu: 500m
+#         memory: 512Mi
+#       defaultRequest:
+#         cpu: 100m
+#         memory: 128Mi
+
+
+===== FILE: gitops/projects/platform-projects.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+spec:
+  description: Clusterinfrastructuur en operators
+  sourceRepos:
+    - https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git
+    - https://argoproj.github.io/argo-helm
+    - https://charts.loft.sh
+    - https://kyverno.github.io/kyverno/
+    - https://prometheus-community.github.io/helm-charts
+    - https://kubernetes-sigs.github.io/metrics-server/
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: '*'
+    - name: prod
+      namespace: '*'
+  clusterResourceWhitelist:
+    - group: '*'
+      kind: '*'
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: apps-dev
+  namespace: argocd
+spec:
+  description: Dev applicatie-workloads
+  sourceRepos:
+    - https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: demo-dev
+  clusterResourceWhitelist:
+    - group: ''
+      kind: Namespace
+      name: demo-dev
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: apps-prod
+  namespace: argocd
+spec:
+  description: Prod applicatie-workloads in vcluster
+  sourceRepos:
+    - https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git
+  destinations:
+    - name: prod
+      namespace: demo-prod
+  clusterResourceWhitelist:
+    - group: ''
+      kind: Namespace
+      name: demo-prod
+
+===== FILE: gitops/root/root-app.yaml =====
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: platform-root
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772.git
+    targetRevision: main
+    path: gitops/apps
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - ServerSideApply=true
+
+
+===== FILE: policies/disallow-host-namespaces.yaml =====
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-host-namespaces
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Disallow host namespaces
+    policies.kyverno.io/category: Pod Security
+spec:
+  evaluation:
+    background:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  validations:
+    - message: Pods must not use the host network, PID, or IPC namespace.
+      expression: |
+        (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
+        ((!has(object.spec.hostNetwork) || !object.spec.hostNetwork) &&
+         (!has(object.spec.hostPID) || !object.spec.hostPID) &&
+         (!has(object.spec.hostIPC) || !object.spec.hostIPC))
+
+
+===== FILE: policies/disallow-latest-tag.yaml =====
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-latest-tag
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Disallow latest image tags
+    policies.kyverno.io/category: Software Supply Chain
+spec:
+  evaluation:
+    background:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  validations:
+    - message: Images must not use the mutable latest tag.
+      expression: |
+        (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
+        (object.spec.containers.all(c, !c.image.matches('(^|:)latest(@|$)')) &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !c.image.matches('(^|:)latest(@|$)'))))
+
+
+===== FILE: policies/disallow-privileged-containers.yaml =====
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-privileged-containers
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Disallow privileged containers
+    policies.kyverno.io/category: Pod Security
+spec:
+  evaluation:
+    background:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  validations:
+    - message: Containers must not run in privileged mode.
+      expression: |
+        (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
+        (object.spec.containers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged) &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, !has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged)))
+
+
+===== FILE: policies/kustomization.yaml =====
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - disallow-privileged-containers.yaml
+  - disallow-host-namespaces.yaml
+  - require-nonroot-containers.yaml
+  - disallow-latest-tag.yaml
+  - require-image-digests.yaml
+  - restrict-image-registries.yaml
+  - require-health-probes.yaml
+  - require-resources.yaml
+  - require-drop-all-capabilities.yaml
+  - require-signed-images.yaml
+
+
+===== FILE: policies/require-drop-all-capabilities.yaml =====
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-drop-all-capabilities
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Drop Linux capabilities
+    policies.kyverno.io/category: Pod Security
+spec:
+  evaluation:
+    background:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  validations:
+    - message: Containers must drop all Linux capabilities.
+      expression: |
+        (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
+        (object.spec.containers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop) &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, has(c.securityContext) && has(c.securityContext.capabilities) && has(c.securityContext.capabilities.drop) && 'ALL' in c.securityContext.capabilities.drop)))
+
+
+===== FILE: policies/require-health-probes.yaml =====
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-health-probes
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Require health probes
+    policies.kyverno.io/category: Reliability
+spec:
+  evaluation:
+    background:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  validations:
+    - message: Every application container must define readiness and liveness probes.
+      expression: |
+        (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
+        (object.spec.containers.all(c, has(c.readinessProbe) && has(c.livenessProbe)) &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, has(c.readinessProbe) && has(c.livenessProbe))))
+
+
+===== FILE: policies/require-image-digests.yaml =====
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-image-digests
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Require immutable image digests
+    policies.kyverno.io/category: Software Supply Chain
+spec:
+  evaluation:
+    background:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  validations:
+    - message: Images must be pinned to a valid SHA-256 digest.
+      expression: |
+        (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
+        (object.spec.containers.all(c, c.image.matches('^.+@sha256:[a-f0-9]{64}$')) &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, c.image.matches('^.+@sha256:[a-f0-9]{64}$'))))
+
+
+===== FILE: policies/require-nonroot-containers.yaml =====
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-nonroot-containers
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Require non-root containers
+    policies.kyverno.io/category: Pod Security
+spec:
+  evaluation:
+    background:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  validations:
+    - message: Every container must run as a non-root user.
+      expression: |
+        (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
+        (object.spec.containers.all(c, (has(c.securityContext) && has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot) || (has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot)) &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, (has(c.securityContext) && has(c.securityContext.runAsNonRoot) && c.securityContext.runAsNonRoot) || (has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot))))
+
+
+===== FILE: policies/require-resources.yaml =====
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-resources
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Require resource requests and memory limits
+    policies.kyverno.io/category: Resource Management
+spec:
+  evaluation:
+    background:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  validations:
+    - message: Containers must set CPU and memory requests and a memory limit.
+      expression: |
+        (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
+        (object.spec.containers.all(c, has(c.resources) && has(c.resources.requests) && has(c.resources.requests.cpu) && has(c.resources.requests.memory) && has(c.resources.limits) && has(c.resources.limits.memory)) &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, has(c.resources) && has(c.resources.requests) && has(c.resources.requests.cpu) && has(c.resources.requests.memory) && has(c.resources.limits) && has(c.resources.limits.memory))))
+
+
+===== FILE: policies/require-signed-images.yaml =====
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: require-signed-demo-images
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Require signed demo images and provenance
+    policies.kyverno.io/category: Software Supply Chain
+spec:
+  validationActions:
+    - Deny
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+    namespaceSelector:
+      matchLabels:
+        cloud-operations.ucll/policy-scope: demo-workloads
+  matchImageReferences:
+    - glob: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo@sha256:*
+  attestors:
+    - name: githubActions
+      cosign:
+        keyless:
+          identities:
+            - subject: https://github.com/Cloud-Operations-UCLL/cloud-operations-2627-evaluation-individual-r1001772/.github/workflows/build-publish.yml@refs/heads/main
+              issuer: https://token.actions.githubusercontent.com
+        ctlog:
+          url: https://rekor.sigstore.dev
+  attestations:
+    - name: buildProvenance
+      intoto:
+        type: https://slsa.dev/provenance/v1
+  validationConfigurations:
+    required: true
+    verifyDigest: true
+  validations:
+    - expression: images.containers.map(image, verifyImageSignatures(image, [attestors.githubActions])).all(result, result > 0)
+      message: Every demo image must have a valid keyless signature from the main-branch build workflow.
+    - expression: images.containers.map(image, verifyAttestationSignatures(image, attestations.buildProvenance, [attestors.githubActions])).all(result, result > 0)
+      message: Every demo image must have signed SLSA build provenance.
+
+
+===== FILE: policies/restrict-image-registries.yaml =====
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: restrict-image-registries
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    policies.kyverno.io/title: Restrict image registries
+    policies.kyverno.io/category: Software Supply Chain
+spec:
+  evaluation:
+    background:
+      enabled: true
+  validationActions:
+    - Audit
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - pods
+  validations:
+    - message: Images must come from an approved public registry.
+      expression: |
+        (object.metadata.namespace != 'demo-dev' && object.metadata.namespace != 'demo-prod') ||
+        (object.spec.containers.all(c, c.image.startsWith('ghcr.io/') || c.image.startsWith('quay.io/') || c.image.startsWith('docker.io/') || c.image.startsWith('registry.k8s.io/') || c.image.startsWith('reg.kyverno.io/')) &&
+         (!has(object.spec.initContainers) || object.spec.initContainers.all(c, c.image.startsWith('ghcr.io/') || c.image.startsWith('quay.io/') || c.image.startsWith('docker.io/') || c.image.startsWith('registry.k8s.io/') || c.image.startsWith('reg.kyverno.io/'))))
+
+
+===== FILE: policies/tests/disallow-host-namespaces/kyverno-test.yaml =====
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: disallow-host-namespaces
+policies:
+  - ../../disallow-host-namespaces.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/host-network-pod.yaml
+results:
+  - policy: disallow-host-namespaces
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: disallow-host-namespaces
+    rule: validation
+    resources:
+      - host-network-pod
+    kind: Pod
+    result: fail
+
+
+===== FILE: policies/tests/disallow-latest/kyverno-test.yaml =====
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: disallow-latest-tag
+policies:
+  - ../../disallow-latest-tag.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/latest-pod.yaml
+results:
+  - policy: disallow-latest-tag
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: disallow-latest-tag
+    rule: validation
+    resources:
+      - latest-pod
+    kind: Pod
+    result: fail
+
+
+===== FILE: policies/tests/disallow-privileged/kyverno-test.yaml =====
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: disallow-privileged-containers
+policies:
+  - ../../disallow-privileged-containers.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/privileged-pod.yaml
+results:
+  - policy: disallow-privileged-containers
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: disallow-privileged-containers
+    rule: validation
+    resources:
+      - privileged-pod
+    kind: Pod
+    result: fail
+
+
+===== FILE: policies/tests/drop-capabilities/kyverno-test.yaml =====
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: require-drop-all-capabilities
+policies:
+  - ../../require-drop-all-capabilities.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/capabilities-pod.yaml
+results:
+  - policy: require-drop-all-capabilities
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: require-drop-all-capabilities
+    rule: validation
+    resources:
+      - capabilities-pod
+    kind: Pod
+    result: fail
+
+
+===== FILE: policies/tests/require-image-digest/kyverno-test.yaml =====
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: require-image-digests
+policies:
+  - ../../require-image-digests.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/tagged-pod.yaml
+results:
+  - policy: require-image-digests
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: require-image-digests
+    rule: validation
+    resources:
+      - tagged-pod
+    kind: Pod
+    result: fail
+
+
+===== FILE: policies/tests/require-nonroot/kyverno-test.yaml =====
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: require-nonroot-containers
+policies:
+  - ../../require-nonroot-containers.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/root-pod.yaml
+results:
+  - policy: require-nonroot-containers
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: require-nonroot-containers
+    rule: validation
+    resources:
+      - root-pod
+    kind: Pod
+    result: fail
+
+
+===== FILE: policies/tests/require-probes/kyverno-test.yaml =====
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: require-health-probes
+policies:
+  - ../../require-health-probes.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/no-probes-pod.yaml
+results:
+  - policy: require-health-probes
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: require-health-probes
+    rule: validation
+    resources:
+      - no-probes-pod
+    kind: Pod
+    result: fail
+
+
+===== FILE: policies/tests/require-resources/kyverno-test.yaml =====
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: require-resources
+policies:
+  - ../../require-resources.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/no-resources-pod.yaml
+results:
+  - policy: require-resources
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: require-resources
+    rule: validation
+    resources:
+      - no-resources-pod
+    kind: Pod
+    result: fail
+
+
+===== FILE: policies/tests/resources/capabilities-pod.yaml =====
+apiVersion: v1
+kind: Pod
+metadata:
+  name: capabilities-pod
+  namespace: demo-dev
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          add:
+            - NET_ADMIN
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+
+
+===== FILE: policies/tests/resources/host-network-pod.yaml =====
+apiVersion: v1
+kind: Pod
+metadata:
+  name: host-network-pod
+  namespace: demo-dev
+spec:
+  hostNetwork: true
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+
+
+===== FILE: policies/tests/resources/latest-pod.yaml =====
+apiVersion: v1
+kind: Pod
+metadata:
+  name: latest-pod
+  namespace: demo-dev
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo:latest@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+
+
+===== FILE: policies/tests/resources/no-probes-pod.yaml =====
+apiVersion: v1
+kind: Pod
+metadata:
+  name: no-probes-pod
+  namespace: demo-dev
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+
+
+===== FILE: policies/tests/resources/no-resources-pod.yaml =====
+apiVersion: v1
+kind: Pod
+metadata:
+  name: no-resources-pod
+  namespace: demo-dev
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+
+
+===== FILE: policies/tests/resources/privileged-pod.yaml =====
+apiVersion: v1
+kind: Pod
+metadata:
+  name: privileged-pod
+  namespace: demo-dev
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        privileged: true
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+
+
+===== FILE: policies/tests/resources/root-pod.yaml =====
+apiVersion: v1
+kind: Pod
+metadata:
+  name: root-pod
+  namespace: demo-dev
+spec:
+  securityContext:
+    runAsNonRoot: false
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        runAsNonRoot: false
+        runAsUser: 0
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+
+
+===== FILE: policies/tests/resources/tagged-pod.yaml =====
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tagged-pod
+  namespace: demo-dev
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo:1.0
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+
+
+===== FILE: policies/tests/resources/unapproved-registry-pod.yaml =====
+apiVersion: v1
+kind: Pod
+metadata:
+  name: unapproved-registry-pod
+  namespace: demo-dev
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: registry.example.com/cloud-operations/demo@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+
+
+===== FILE: policies/tests/resources/valid-pod.yaml =====
+apiVersion: v1
+kind: Pod
+metadata:
+  name: compliant-pod
+  namespace: demo-dev
+spec:
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: demo
+      image: ghcr.io/cloud-operations-ucll/cloud-operations-2627-evaluation-individual-r1001772/demo@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 64Mi
+      readinessProbe:
+        httpGet:
+          path: /readyz
+          port: 8080
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+
+
+===== FILE: policies/tests/restrict-registries/kyverno-test.yaml =====
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: restrict-image-registries
+policies:
+  - ../../restrict-image-registries.yaml
+resources:
+  - ../resources/valid-pod.yaml
+  - ../resources/unapproved-registry-pod.yaml
+results:
+  - policy: restrict-image-registries
+    rule: validation
+    resources:
+      - compliant-pod
+    kind: Pod
+    result: pass
+  - policy: restrict-image-registries
+    rule: validation
+    resources:
+      - unapproved-registry-pod
+    kind: Pod
+    result: fail
+
+
+===== FILE: scripts/register-vcluster-prod.ps1 =====
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$ExpectedContext,
+
+    [switch]$DryRun,
+
+    [switch]$UseAdminClientCert
+)
+
+$ErrorActionPreference = "Stop"
+
+$vclusterNamespace = "vcluster-prod"
+$vclusterService = "prod"
+$vclusterSecretName = "vc-prod"
+$servingSecretName = "prod-certs"
+$argocdNamespace = "argocd"
+$clusterSecretName = "cluster-prod"
+
+$currentContext = (& kubectl config current-context).Trim()
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not read the current kubectl context. Check your kubeconfig."
+}
+if ($currentContext -ne $ExpectedContext) {
+    throw "Current context '$currentContext' does not match -ExpectedContext '$ExpectedContext'."
+}
+
+$applicationJson = & kubectl --context $ExpectedContext -n $argocdNamespace get application vcluster-prod -o json
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not read the vcluster-prod Argo CD Application."
+}
+$application = ($applicationJson -join "`n") | ConvertFrom-Json
+if ($application.status.health.status -ne "Healthy") {
+    throw "The vcluster-prod Application must be Healthy before registration."
+}
+
+$serviceJson = & kubectl --context $ExpectedContext -n $vclusterNamespace get service $vclusterService -o json
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not read the vcluster Service."
+}
+$service = ($serviceJson -join "`n") | ConvertFrom-Json
+if ($service.spec.type -ne "ClusterIP" -or $service.spec.clusterIP -eq "None") {
+    throw "The vcluster Service must have a ClusterIP."
+}
+if (-not ($service.spec.ports | Where-Object { $_.port -eq 443 })) {
+    throw "The vcluster Service does not expose port 443."
+}
+
+$sourceSecretJson = & kubectl --context $ExpectedContext -n $vclusterNamespace get secret $vclusterSecretName -o json
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not read the generated vcluster credential Secret."
+}
+$sourceSecret = ($sourceSecretJson -join "`n") | ConvertFrom-Json
+
+$servingSecretJson = & kubectl --context $ExpectedContext -n $vclusterNamespace get secret $servingSecretName -o json
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not read the vcluster serving certificate."
+}
+$servingSecret = ($servingSecretJson -join "`n") | ConvertFrom-Json
+$servingCertificateBytes = [Convert]::FromBase64String($servingSecret.data.'apiserver.crt')
+$servingCertificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($servingCertificateBytes)
+$subjectAlternativeName = $servingCertificate.Extensions |
+    Where-Object { $_.Oid.FriendlyName -eq "Subject Alternative Name" }
+if (-not $subjectAlternativeName -or $subjectAlternativeName.Format($false) -notmatch '(^|,\s*)DNS Name=prod(,|$)') {
+    throw "The vcluster serving certificate does not contain the expected 'prod' DNS name."
+}
+
+$caData = $sourceSecret.data.'certificate-authority'
+$certData = $sourceSecret.data.'client-certificate'
+$keyData = $sourceSecret.data.'client-key'
+if (-not $caData -or -not $certData -or -not $keyData) {
+    throw "The generated vcluster Secret is missing CA or client certificate data."
+}
+
+$server = "https://$vclusterService.$vclusterNamespace.svc.cluster.local:443"
+
+if ($UseAdminClientCert -or $DryRun) {
+    $clusterConfig = @{
+        tlsClientConfig = @{
+            insecure = $false
+            serverName = $vclusterService
+            caData = $caData
+            certData = $certData
+            keyData = $keyData
+        }
+    } | ConvertTo-Json -Compress -Depth 4
+}
+else {
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("vc-reg-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $tempDir | Out-Null
+    $caFile = Join-Path $tempDir "ca.crt"
+    $certFile = Join-Path $tempDir "client.crt"
+    $keyFile = Join-Path $tempDir "client.key"
+    $pfJob = $null
+
+    try {
+        [IO.File]::WriteAllBytes($caFile, [Convert]::FromBase64String($caData))
+        [IO.File]::WriteAllBytes($certFile, [Convert]::FromBase64String($certData))
+        [IO.File]::WriteAllBytes($keyFile, [Convert]::FromBase64String($keyData))
+
+        # Use the generated kubeconfig to bootstrap the scoped ServiceAccount inside the vcluster.
+        $vcKubeconfig = Join-Path $tempDir "vc.kubeconfig"
+        @"
+apiVersion: v1
+kind: Config
+clusters:
+- name: prod
+  cluster:
+    server: https://127.0.0.1:8443
+    tls-server-name: $vclusterService
+    certificate-authority: $caFile
+users:
+- name: bootstrap-admin
+  user:
+    client-certificate: $certFile
+    client-key: $keyFile
+contexts:
+- name: prod
+  context:
+    cluster: prod
+    user: bootstrap-admin
+current-context: prod
+"@ | Set-Content -Path $vcKubeconfig
+
+        $pfJob = Start-Job -ScriptBlock {
+            param($ctx, $ns, $svc)
+            & kubectl --context $ctx -n $ns port-forward "svc/$svc" 8443:443
+        } -ArgumentList $ExpectedContext, $vclusterNamespace, $vclusterService
+
+        $apiReady = $false
+        $lastReadyProbe = ""
+        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            if ($pfJob.State -in @("Completed", "Failed", "Stopped")) {
+                $portForwardOutput = (Receive-Job -Job $pfJob 2>&1 | Out-String).Trim()
+                throw "The vcluster port-forward exited before the API became ready. $portForwardOutput"
+            }
+
+            $previousErrorActionPreference = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = "Continue"
+                $readyResponse = & kubectl --kubeconfig $vcKubeconfig --request-timeout=2s get --raw=/readyz 2>&1
+                $readyExitCode = $LASTEXITCODE
+            }
+            finally {
+                $ErrorActionPreference = $previousErrorActionPreference
+            }
+            $lastReadyProbe = ($readyResponse -join "").Trim()
+            if ($readyExitCode -eq 0 -and $lastReadyProbe -eq "ok") {
+                $apiReady = $true
+                break
+            }
+
+            Start-Sleep -Seconds 1
+        }
+        if (-not $apiReady) {
+            throw "The vcluster API did not become ready through the port-forward within 30 seconds. Last probe: $lastReadyProbe"
+        }
+
+        $rbacManifest = @"
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-prod
+  labels:
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: argo-rollouts
+  labels:
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kyverno
+  labels:
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn-version: latest
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: argocd-deployer
+  namespace: kube-system
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: argocd-deployer-token
+  namespace: kube-system
+  annotations:
+    kubernetes.io/service-account.name: argocd-deployer
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argocd-prod-namespaced-deployer
+rules:
+  - apiGroups: ["*"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: argocd-prod-platform-deployer
+rules:
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources: ["customresourcedefinitions"]
+    resourceNames:
+      - analysisruns.argoproj.io
+      - analysistemplates.argoproj.io
+      - clusteranalysistemplates.argoproj.io
+      - experiments.argoproj.io
+      - rollouts.argoproj.io
+    verbs: ["update", "patch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames:
+      - argo-rollouts-prod
+      - argo-rollouts-prod-aggregate-to-admin
+      - argo-rollouts-prod-aggregate-to-edit
+      - argo-rollouts-prod-aggregate-to-view
+    verbs: ["update", "patch", "delete", "escalate", "bind"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterrolebindings"]
+    resourceNames: ["argo-rollouts-prod"]
+    verbs: ["update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["demo-prod", "argo-rollouts", "kyverno", "monitoring"]
+    verbs: ["update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: argocd-prod-platform-deployer
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-platform-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-namespaced
+  namespace: demo-prod
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-namespaced-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-demo-prod
+  namespace: demo-prod
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-platform-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-namespaced
+  namespace: argo-rollouts
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-namespaced-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-rollouts
+  namespace: argo-rollouts
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-platform-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-namespaced
+  namespace: kyverno
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-namespaced-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-kyverno
+  namespace: kyverno
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-platform-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-deployer-namespaced
+  namespace: monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: argocd-prod-namespaced-deployer
+subjects:
+  - kind: ServiceAccount
+    name: argocd-deployer
+    namespace: kube-system
+"@
+        $rbacManifest | & kubectl --kubeconfig $vcKubeconfig apply --server-side --field-manager=register-vcluster-prod -f -
+        if ($LASTEXITCODE -ne 0) {
+            throw "Could not configure scoped ServiceAccount inside vcluster-prod."
+        }
+
+        $bearerTokenB64 = $null
+        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $tokenResponse = & kubectl --kubeconfig $vcKubeconfig --request-timeout=2s -n kube-system get secret argocd-deployer-token -o jsonpath='{.data.token}' 2>$null
+            if ($LASTEXITCODE -eq 0 -and $tokenResponse) {
+                $bearerTokenB64 = ($tokenResponse -join "").Trim()
+                break
+            }
+            Start-Sleep -Seconds 1
+        }
+        if (-not $bearerTokenB64) {
+            throw "The argocd-deployer ServiceAccount token was not available within 30 seconds."
+        }
+        $bearerToken = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($bearerTokenB64))
+
+        $clusterConfig = @{
+            bearerToken = $bearerToken
+            tlsClientConfig = @{
+                insecure = $false
+                serverName = $vclusterService
+                caData = $caData
+            }
+        } | ConvertTo-Json -Compress -Depth 4
+    }
+    finally {
+        if ($pfJob) {
+            Stop-Job $pfJob -ErrorAction SilentlyContinue
+            Remove-Job $pfJob -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$clusterSecret = @{
+    apiVersion = "v1"
+    kind = "Secret"
+    metadata = @{
+        name = $clusterSecretName
+        namespace = $argocdNamespace
+        labels = @{
+            "argocd.argoproj.io/secret-type" = "cluster"
+            env = "prod"
+        }
+    }
+    type = "Opaque"
+    stringData = @{
+        name = "prod"
+        server = $server
+        namespaces = "demo-prod,argo-rollouts,kyverno,monitoring"
+        clusterResources = "true"
+        config = $clusterConfig
+    }
+} | ConvertTo-Json -Depth 8
+
+$kubectlArgs = @("--context", $ExpectedContext, "apply", "--server-side", "--field-manager=register-vcluster-prod", "-f", "-")
+if ($DryRun) {
+    $kubectlArgs += "--dry-run=server"
+}
+
+$clusterSecret | & kubectl @kubectlArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not register the vcluster with Argo CD."
+}
+if ($DryRun) {
+    Write-Host "Server-side dry run succeeded; no Secret was created."
+}
+
+
