@@ -3,6 +3,8 @@ kind: AnalysisTemplate
 metadata:
   name: demo-error-rate
 spec:
+  args:
+    - name: canary-hash
   metrics:
     - name: http-error-rate
       interval: 30s
@@ -15,8 +17,8 @@ spec:
           address: http://prometheus-server.monitoring.svc.cluster.local
           query: |
             (
-              sum(rate(demo_http_requests_total{status_code="500"}[2m])) /
-              clamp_min(sum(rate(demo_http_requests_total[2m])), 0.001)
+              sum(rate(demo_http_requests_total{status_code="500",rollouts_pod_template_hash="{{args.canary-hash}}"}[2m])) /
+              clamp_min(sum(rate(demo_http_requests_total{rollouts_pod_template_hash="{{args.canary-hash}}"}[2m])), 0.001)
             ) or vector(0)
 ---
 apiVersion: argoproj.io/v1alpha1
@@ -24,6 +26,8 @@ kind: AnalysisTemplate
 metadata:
   name: demo-memory-limit
 spec:
+  args:
+    - name: canary-hash
   metrics:
     - name: retained-memory
       interval: 30s
@@ -34,4 +38,4 @@ spec:
       provider:
         prometheus:
           address: http://prometheus-server.monitoring.svc.cluster.local
-          query: max(demo_retained_memory_bytes) or vector(0)
+          query: max(demo_retained_memory_bytes{rollouts_pod_template_hash="{{args.canary-hash}}"}) or vector(0)
